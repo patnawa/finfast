@@ -6666,6 +6666,24 @@ function QuotationHistory({
                             สร้างใบแจ้งหนี้
                           </button>
                         )}
+                      {["approved", "sent"].includes(quote.status) && quote.id && (
+                        <button
+                          className="icon-text"
+                          onClick={async () => {
+                            try {
+                              const { data } = await api.shareQuotation(quote.id);
+                              await navigator.clipboard?.writeText(data.url).catch(() => {});
+                              notify(`คัดลอกลิงก์ให้ลูกค้าแล้ว: ${data.url}`);
+                            } catch (error) {
+                              notify(error.message);
+                            }
+                          }}
+                          disabled={loading}
+                        >
+                          <Share2 size={16} />
+                          แชร์ลิงก์ให้ลูกค้า
+                        </button>
+                      )}
                       <button
                         className="icon-text"
                         onClick={() => openHistory(quote)}

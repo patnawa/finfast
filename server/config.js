@@ -29,6 +29,7 @@ const schema = z.object({
   SAP_B1_DEFAULT_TAX_CODE: z.string().default('O7'),
   SAP_B1_DEFAULT_WAREHOUSE: z.string().default('01'),
   SAP_B1_SYNC_INTERVAL_MS: z.coerce.number().int().positive().default(15000),
+  LINE_CHANNEL_ACCESS_TOKEN: z.string().default(''),
 })
 
 export const config = schema.parse(process.env)

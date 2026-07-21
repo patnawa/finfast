@@ -341,8 +341,9 @@ test('quoting an off-catalog price needs a right only an admin can grant', async
   assert.match(guard, /if \(differsFromCatalog && !canOverridePrice\)/)
   assert.match(guard, /status: 403, code: 'price_override_required'/)
 
-  // A missing catalog price is an override too, not a free pass.
-  assert.match(guard, /catalogPrice === null \|\| !requestedPrice\.eq\(catalogPrice\)/)
+  // A missing effective price (no catalog or contract price) is an override too,
+  // not a free pass. Contract pricing makes the customer's price the effective one.
+  assert.match(guard, /effectivePrice === null \|\| !requestedPrice\.eq\(effectivePrice\)/)
 
   // The permitted path must not additionally demand a reason string: no UI
   // sends one, so requiring it blocked every off-catalog quotation.

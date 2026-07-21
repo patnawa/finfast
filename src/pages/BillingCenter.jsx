@@ -261,6 +261,8 @@ export default function BillingCenter({ mode, currentUser, notify, backendOnline
                       {["issued", "partially_paid", "paid"].includes(invoice.status) && canManage && <button className="icon-text" onClick={() => setNoteInvoice(invoice)} disabled={busy}><FilePlus size={15} /> ลด/เพิ่มหนี้</button>}
                       {["issued", "partially_paid", "paid"].includes(invoice.status) && canManage && <button className="icon-text" onClick={() => setDeliveryInvoice(invoice)} disabled={busy}><Truck size={15} /> ส่งของ</button>}
                       {invoice.number && <button className="icon-text" onClick={() => openPreview("invoice", invoice.id)} disabled={busy}><Printer size={15} /> พิมพ์</button>}
+                      {invoice.number && canManage && <button className="icon-text" onClick={() => runAction(async () => { const m = await api.sendDocument("invoice", invoice.id, "line"); notify(m.data.stub ? "ส่งแล้ว (ตัวอย่าง — ยังไม่ได้ตั้งค่า LINE token)" : "ส่งทาง LINE แล้ว"); })} disabled={busy}><FileDown size={15} /> ส่ง LINE</button>}
+                      {invoice.number && <button className="icon-text" onClick={() => window.open(`/api/invoices/${invoice.id}/etax-xml`, "_blank")} disabled={busy}>e-Tax XML</button>}
                       {["draft", "issued"].includes(invoice.status) && invoice.paidAmount === 0 && canManage && <button className="icon-text" onClick={() => setVoidTarget({ kind: "invoice", id: invoice.id, label: invoice.number || "ฉบับร่าง" })} disabled={busy}><Ban size={15} /> ยกเลิก</button>}
                     </div>
                   </td>

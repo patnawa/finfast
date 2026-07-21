@@ -10,6 +10,8 @@ import { calculateQuoteTotalsExact } from './calculations.js'
 import { createSessionToken, decoyCredentials, hashPassword, hashSessionToken, parseCookies, sessionCookie, validatePassword, verifyPassword } from './auth.js'
 import { MENU_IDS, effectiveMenuPermissions, normalizeMenuPermissions } from './menu-permissions.js'
 import { buildPromptPayPayload } from './promptpay.js'
+import { deliverMessage } from './notifier.js'
+import { buildEtaxInvoiceXml } from './etax.js'
 
 const uuid = z.string().uuid()
 const quotationStatuses = ['draft', 'pending_approval', 'approved', 'sent', 'rejected', 'expired', 'cancelled']
@@ -34,6 +36,9 @@ const customerInput = z.object({
   taxId: z.string().trim().max(20).optional().nullable(), phone: z.string().trim().max(50).optional().nullable(),
   email: z.string().trim().email().optional().nullable().or(z.literal('')), contact: z.string().trim().max(255).optional().nullable(),
   address: z.string().trim().max(2000).optional().nullable(), paymentTermsDays: z.coerce.number().int().min(0).max(3650).default(0),
+  creditLimit: z.preprocess(value => value === '' || value === null || value === undefined ? null : value, decimalInput({ name: 'creditLimit', scale: 2, min: 0, max: '1000000000000' }).nullable()).optional(),
+  creditHold: z.boolean().optional(),
+  lineUserId: z.string().trim().max(64).optional().nullable(),
 })
 const quoteLineInput = z.object({
   productId: z.string().uuid().optional().nullable(), sku: z.string().max(80).optional().nullable(),
@@ -193,7 +198,7 @@ const requireProductManagement = (req, _res, next) => {
   next()
 }
 
-const validateQuoteProducts = async (client, companyId, lines, context) => {
+const validateQuoteProducts = async (client, companyId, lines, context, customerId = null) => {
   const productIds = [...new Set(lines.map(line => line.productId).filter(Boolean))]
   if (!productIds.length) return lines
   const products = await client.query(
@@ -204,6 +209,12 @@ const validateQuoteProducts = async (client, companyId, lines, context) => {
     throw Object.assign(new Error('พบสินค้าที่ไม่อยู่ในบริษัทนี้หรือถูกปิดใช้งาน'), { status: 400, code: 'invalid_reference' })
   }
 
+  // A contract price for this customer becomes their effective catalog price.
+  const contractPrices = new Map()
+  if (customerId) {
+    const cp = await client.query('SELECT product_id,price FROM customer_prices WHERE company_id=$1 AND customer_id=$2 AND product_id=ANY($3::uuid[])', [companyId, customerId, productIds])
+    for (const row of cp.rows) contractPrices.set(row.product_id, new Decimal(String(row.price)))
+  }
   const byId = new Map(products.rows.map(product => [product.id, product]))
   // Quoting a price the catalog does not carry is a financial decision, so it
   // is gated on a right only an admin can grant: the admin/manager roles, or
@@ -216,11 +227,13 @@ const validateQuoteProducts = async (client, companyId, lines, context) => {
     const product = byId.get(line.productId)
     const requestedPrice = new Decimal(line.unitPrice)
     const catalogPrice = product.price === null || product.price === undefined ? null : new Decimal(String(product.price))
-    const differsFromCatalog = catalogPrice === null || !requestedPrice.eq(catalogPrice)
+    const contractPrice = contractPrices.get(line.productId) ?? null
+    const effectivePrice = contractPrice ?? catalogPrice
+    const differsFromCatalog = effectivePrice === null || !requestedPrice.eq(effectivePrice)
     if (differsFromCatalog && !canOverridePrice) {
-      const message = catalogPrice === null
+      const message = effectivePrice === null
         ? 'สินค้านี้ยังไม่มีราคาใน Catalog ต้องให้ผู้ที่ Admin มอบสิทธิ์จัดการคลังสินค้าเป็นผู้กำหนดราคา'
-        : 'ราคาที่เสนอไม่ตรงกับ Catalog ต้องให้ผู้ที่ Admin มอบสิทธิ์จัดการคลังสินค้าเป็นผู้กำหนดราคา'
+        : 'ราคาที่เสนอไม่ตรงกับราคาที่กำหนด ต้องให้ผู้ที่ Admin มอบสิทธิ์จัดการคลังสินค้าเป็นผู้กำหนดราคา'
       throw Object.assign(new Error(message), { status: 403, code: 'price_override_required' })
     }
     // Quoting below cost erodes margin, so it needs the same price-override right.
@@ -236,7 +249,7 @@ const validateQuoteProducts = async (client, companyId, lines, context) => {
       // arbitrary replacement text is never allowed to replace the master name.
       description: String(line.description || '').startsWith(product.name) ? line.description : product.name,
       unit: product.unit,
-      unitPrice: (catalogPrice && !differsFromCatalog ? catalogPrice : requestedPrice).toFixed(4),
+      unitPrice: (effectivePrice && !differsFromCatalog ? effectivePrice : requestedPrice).toFixed(4),
       productVersion: product.version,
     }
   })
@@ -273,6 +286,7 @@ const customerDto = row => ({
   id: row.id, code: row.customer_code, sapCardCode: row.sap_card_code, name: row.name,
   taxId: row.tax_id, phone: row.phone, email: row.email, contact: row.contact_name,
   address: row.address, paymentTermsDays: row.payment_terms_days, active: row.active,
+  creditLimit: row.credit_limit === null || row.credit_limit === undefined ? null : Number(row.credit_limit), creditHold: Boolean(row.credit_hold), lineUserId: row.line_user_id || null,
   archivedAt: row.archived_at, archiveReason: row.archive_reason,
   ...(row.quotation_count !== undefined ? { quotationCount: Number(row.quotation_count || 0) } : {}),
   ...(row.last_quotation_at !== undefined ? { lastQuotationAt: row.last_quotation_at } : {}),
@@ -457,6 +471,7 @@ const invoiceInput = z.object({
   taxInclusive: z.boolean().default(false),
   idempotencyKey: z.string().uuid().optional(),
   sourceQuotationId: z.string().uuid().optional().nullable(),
+  overrideCredit: z.boolean().default(false),
   customer: customerInput,
   invoiceDate: z.iso.date().transform(value => new Date(`${value}T00:00:00.000Z`)),
   dueDays: z.coerce.number().int().min(0).max(365).default(30),
@@ -656,6 +671,29 @@ const recurringDto = row => ({
   nextRunDate: row.next_run_date, active: row.active, lastGeneratedAt: row.last_generated_at, generatedCount: row.generated_count,
   lineCount: Array.isArray(row.lines) ? row.lines.length : 0, version: Number(row.version), createdAt: row.created_at, updatedAt: row.updated_at,
 })
+const poLineInput = z.object({
+  productId: z.string().uuid().optional().nullable(),
+  sku: z.string().max(80).optional().nullable(),
+  description: z.string().min(1).max(1000),
+  quantity: decimalInput({ name: 'quantity', scale: 4, min: '0.0001', max: '1000000' }),
+  unit: z.string().min(1).max(50),
+  unitCost: decimalInput({ name: 'unitCost', scale: 4, min: 0, max: '1000000' }).default('0'),
+})
+const poInput = z.object({
+  supplierId: z.string().uuid(),
+  orderDate: z.iso.date().transform(value => new Date(`${value}T00:00:00.000Z`)),
+  expectedDays: z.coerce.number().int().min(0).max(365).default(7),
+  taxRate: decimalInput({ name: 'taxRate', scale: 4, min: 0, max: 100 }).default('7'),
+  note: z.string().max(2000).optional().nullable(),
+  status: z.enum(['draft', 'ordered']).default('ordered'),
+  lines: z.array(poLineInput).min(1).max(500),
+})
+const poDto = row => ({
+  id: row.id, number: row.po_number, supplierId: row.supplier_id, supplier: row.supplier_snapshot?.name || row.supplier_name,
+  orderDate: row.order_date, expectedDate: row.expected_date, status: row.status,
+  subtotal: Number(row.subtotal), taxRate: Number(row.tax_rate), taxTotal: Number(row.tax_total), grandTotal: Number(row.grand_total), total: Number(row.grand_total),
+  note: row.note, receivedAt: row.received_at, billId: row.bill_id || null, version: Number(row.version), createdAt: row.created_at, updatedAt: row.updated_at,
+})
 const advanceRecurrence = (iso, interval) => {
   const date = new Date(`${iso instanceof Date ? iso.toISOString().slice(0, 10) : String(iso).slice(0, 10)}T00:00:00.000Z`)
   date.setUTCMonth(date.getUTCMonth() + (interval === 'monthly' ? 1 : interval === 'quarterly' ? 3 : 12))
@@ -674,6 +712,28 @@ const applyStockMovement = async (client, { companyId, productId, quantity, type
   await client.query('UPDATE products SET stock_on_hand=$2,updated_at=now() WHERE id=$1', [productId, newBalance.toFixed(4)])
   await client.query('INSERT INTO stock_movements(company_id,product_id,movement_type,quantity,balance_after,reason,reference_type,reference_id,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)', [companyId, productId, type, delta.toFixed(4), newBalance.toFixed(4), reason, referenceType, referenceId, userId])
   return newBalance
+}
+
+// Open receivables and overdue amount for a customer, from issued/partly-paid invoices.
+const customerCreditExposure = async (client, companyId, customerId) => {
+  const result = await client.query(`SELECT
+      coalesce(sum(grand_total + debit_note_total - credit_note_total - paid_amount),0) exposure,
+      coalesce(sum(CASE WHEN due_date < current_date THEN grand_total + debit_note_total - credit_note_total - paid_amount ELSE 0 END),0) overdue
+    FROM invoices WHERE company_id=$1 AND customer_id=$2 AND status IN ('issued','partially_paid')`, [companyId, customerId])
+  return { exposure: new Decimal(String(result.rows[0].exposure)), overdue: new Decimal(String(result.rows[0].overdue)) }
+}
+const assertCustomerCredit = async (client, companyId, customer, newInvoiceGrand, context, overrideCredit) => {
+  const canOverride = overrideCredit && ['admin', 'manager'].includes(context.user_role)
+  if (customer.credit_hold && !canOverride) {
+    throw Object.assign(new Error('ลูกค้ารายนี้ถูกระงับเครดิต (credit hold) ไม่สามารถออกใบแจ้งหนี้ได้'), { status: 409, code: 'credit_hold' })
+  }
+  if (customer.credit_limit !== null && customer.credit_limit !== undefined) {
+    const { exposure } = await customerCreditExposure(client, companyId, customer.id)
+    const projected = exposure.plus(String(newInvoiceGrand))
+    if (projected.gt(String(customer.credit_limit)) && !canOverride) {
+      throw Object.assign(new Error(`เกินวงเงินเครดิต (วงเงิน ${Number(customer.credit_limit).toLocaleString('th-TH')} · ค้างอยู่ ${exposure.toFixed(2)} บาท)`), { status: 409, code: 'credit_limit_exceeded' })
+    }
+  }
 }
 
 export function createApp({ db, config, sap }) {
@@ -849,6 +909,9 @@ export function createApp({ db, config, sap }) {
 
   app.use('/api', async (req, _res, next) => {
     try {
+      // The customer portal (PIN session) and public share links carry their own
+      // auth (session cookie / token), so skip staff auth for them.
+      if (req.path.startsWith('/portal') || req.path.startsWith('/public')) return next()
       const token = parseCookies(req.headers.cookie)[cookieName] || String(req.get('authorization') || '').replace(/^Bearer\s+/i, '')
       if (!token) throw Object.assign(new Error('กรุณาเข้าสู่ระบบ'), { status: 401 })
       const result = await db.query(`SELECT s.id session_id,s.last_seen_at session_last_seen,u.*,c.company_code,c.legal_name company_name,c.default_tax_rate,c.quote_prefix
@@ -1270,6 +1333,9 @@ export function createApp({ db, config, sap }) {
           ['phone', 'phone', value => value || null], ['email', 'email', value => value || null],
           ['contact', 'contact_name', value => value || null], ['address', 'address', value => value || null],
           ['paymentTermsDays', 'payment_terms_days', value => value],
+          ['creditLimit', 'credit_limit', value => (value === undefined ? null : value)],
+          ['creditHold', 'credit_hold', value => Boolean(value)],
+          ['lineUserId', 'line_user_id', value => value || null],
         ]
         for (const [key, column, transform] of fields) {
           if (!Object.hasOwn(input, key)) continue
@@ -1360,6 +1426,23 @@ export function createApp({ db, config, sap }) {
         return result.rows[0]
       })
       res.json({ data: shippingRateDto(updated) })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/customers/:id/credit', requireMenuAccess('customers'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const customer = await db.query('SELECT * FROM customers WHERE id=$1 AND company_id=$2', [id, req.context.company_id])
+      if (!customer.rowCount) throw Object.assign(new Error('ไม่พบข้อมูลลูกค้า'), { status: 404 })
+      const { exposure, overdue } = await customerCreditExposure(db, req.context.company_id, id)
+      const limit = customer.rows[0].credit_limit
+      res.json({ data: {
+        creditLimit: limit === null || limit === undefined ? null : Number(limit),
+        creditHold: Boolean(customer.rows[0].credit_hold),
+        exposure: Number(exposure.toFixed(2)),
+        overdue: Number(overdue.toFixed(2)),
+        available: limit === null || limit === undefined ? null : Number(new Decimal(String(limit)).minus(exposure).toFixed(2)),
+      } })
     } catch (error) { next(error) }
   })
 
@@ -1664,7 +1747,7 @@ export function createApp({ db, config, sap }) {
         if (Number(current.version) !== input.version) throw Object.assign(new Error('เอกสารถูกแก้ไขโดยผู้ใช้อื่น กรุณาโหลดฉบับล่าสุด'), { status: 409 })
         const issuer = await client.query('SELECT * FROM issuer_companies WHERE id=$1 AND tenant_company_id=$2 AND active=true', [input.issuerCompanyId, req.context.company_id])
         if (!issuer.rowCount) throw Object.assign(new Error('ไม่พบบริษัทผู้ออกเอกสาร'), { status: 400 })
-        const lines = await validateQuoteProducts(client, req.context.company_id, input.lines, req.context)
+        const lines = await validateQuoteProducts(client, req.context.company_id, input.lines, req.context, input.customer?.id || input.customerId || null)
         rejectUnsupportedTaxCodes(lines)
         const customerResult = await client.query('SELECT * FROM customers WHERE id=$1 AND company_id=$2 AND active=true', [input.customer.id, req.context.company_id])
         if (!customerResult.rowCount) throw Object.assign(new Error('ไม่พบลูกค้าที่เลือกหรือลูกค้าถูกพักการใช้งาน'), { status: 409 })
@@ -1707,7 +1790,7 @@ export function createApp({ db, config, sap }) {
           ? await client.query('SELECT * FROM issuer_companies WHERE id=$1 AND tenant_company_id=$2 AND active=true', [input.issuerCompanyId, req.context.company_id])
           : await client.query('SELECT * FROM issuer_companies WHERE tenant_company_id=$1 AND is_default=true AND active=true', [req.context.company_id])
         if (!issuer.rowCount) throw Object.assign(new Error('ไม่พบบริษัทผู้ออกเอกสารที่เลือก'), { status: 400 })
-        const lines = await validateQuoteProducts(client, req.context.company_id, input.lines, req.context)
+        const lines = await validateQuoteProducts(client, req.context.company_id, input.lines, req.context, input.customer?.id || input.customerId || null)
         rejectUnsupportedTaxCodes(lines)
         const shipping = await resolveShippingRate(client, req.context.company_id, input.shippingRateId, input.shippingRateVersion, input.customShipping)
         const totals = calculateQuoteTotalsForApi(lines, input.taxRate, shipping.amount, { taxInclusive: input.taxInclusive })
@@ -1936,11 +2019,12 @@ export function createApp({ db, config, sap }) {
           if (!['approved', 'sent'].includes(quotation.rows[0].status)) throw Object.assign(new Error('อ้างอิงได้เฉพาะใบเสนอราคาที่อนุมัติหรือส่งแล้ว'), { status: 409 })
           sourceQuotationId = quotation.rows[0].id
         }
-        const lines = await validateQuoteProducts(client, req.context.company_id, input.lines, req.context)
+        const lines = await validateQuoteProducts(client, req.context.company_id, input.lines, req.context, input.customer?.id || input.customerId || null)
         rejectUnsupportedTaxCodes(lines)
         const shipping = await resolveShippingRate(client, req.context.company_id, input.shippingRateId, input.shippingRateVersion, input.customShipping)
         const totals = calculateQuoteTotalsForApi(lines, input.taxRate, shipping.amount, { taxInclusive: input.taxInclusive })
         const customer = await resolveInvoiceCustomer(client, req.context.company_id, input, req.context.user_id)
+        await assertCustomerCredit(client, req.context.company_id, customer, totals.grandTotal, req.context, input.overrideCredit)
         const date = input.invoiceDate
         const dueDate = new Date(date); dueDate.setUTCDate(dueDate.getUTCDate() + input.dueDays)
         const title = req.context.job_title || ROLE_TITLE_TH[req.context.user_role] || 'ผู้ออกเอกสาร'
@@ -1974,7 +2058,7 @@ export function createApp({ db, config, sap }) {
             sourceQuotationId = quotation.rows[0].id
           }
         }
-        const lines = await validateQuoteProducts(client, req.context.company_id, input.lines, req.context)
+        const lines = await validateQuoteProducts(client, req.context.company_id, input.lines, req.context, input.customer?.id || input.customerId || null)
         rejectUnsupportedTaxCodes(lines)
         const customerResult = await client.query('SELECT * FROM customers WHERE id=$1 AND company_id=$2 AND active=true', [input.customer.id, req.context.company_id])
         if (!customerResult.rowCount) throw Object.assign(new Error('ไม่พบลูกค้าที่เลือกหรือลูกค้าถูกพักการใช้งาน'), { status: 409 })
@@ -2226,7 +2310,7 @@ export function createApp({ db, config, sap }) {
         if (!invoiceResult.rowCount) throw Object.assign(new Error('ไม่พบใบแจ้งหนี้อ้างอิง'), { status: 400, code: 'invalid_reference' })
         const invoice = invoiceResult.rows[0]
         if (!['issued', 'partially_paid', 'paid'].includes(invoice.status)) throw Object.assign(new Error('ออกใบลดหนี้/เพิ่มหนี้ได้เฉพาะใบกำกับภาษีที่ออกเลขที่แล้ว'), { status: 409 })
-        const lines = await validateQuoteProducts(client, req.context.company_id, input.lines, req.context)
+        const lines = await validateQuoteProducts(client, req.context.company_id, input.lines, req.context, input.customer?.id || input.customerId || null)
         rejectUnsupportedTaxCodes(lines)
         const totals = calculateQuoteTotalsForApi(lines, input.taxRate, 0, { taxInclusive: input.taxInclusive })
         const grand = new Decimal(totals.grandTotal)
@@ -2411,6 +2495,104 @@ export function createApp({ db, config, sap }) {
         bySalesperson: bySales.rows.map(row => ({ name: row.name, count: Number(row.cnt), value: Number(row.val) })),
         monthly: monthly.rows.map(row => ({ month: row.ym, count: Number(row.cnt), value: Number(row.val) })),
       } })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/reports/pp30', requireMenuAccess('reports'), async (req, res, next) => {
+    try {
+      const { dateFrom, dateTo } = reportRange(req.query)
+      const params = [req.context.company_id, dateFrom, dateTo]
+      const baseExpr = `round(subtotal-discount_total+shipping_amount-CASE WHEN tax_inclusive THEN tax_total ELSE 0 END,2)`
+      const [inv, notes, bills] = await Promise.all([
+        db.query(`SELECT coalesce(sum(${baseExpr}),0) base, coalesce(sum(tax_total),0) tax FROM invoices WHERE company_id=$1 AND invoice_number IS NOT NULL AND status<>'void' AND ($2::date IS NULL OR invoice_date>=$2::date) AND ($3::date IS NULL OR invoice_date<=$3::date)`, params),
+        db.query(`SELECT coalesce(sum((CASE WHEN note_type='credit' THEN -1 ELSE 1 END)*${baseExpr}),0) base, coalesce(sum((CASE WHEN note_type='credit' THEN -1 ELSE 1 END)*tax_total),0) tax FROM credit_debit_notes WHERE company_id=$1 AND status<>'void' AND ($2::date IS NULL OR note_date>=$2::date) AND ($3::date IS NULL OR note_date<=$3::date)`, params),
+        db.query(`SELECT coalesce(sum(subtotal),0) base, coalesce(sum(tax_total),0) tax FROM supplier_bills WHERE company_id=$1 AND status<>'void' AND ($2::date IS NULL OR bill_date>=$2::date) AND ($3::date IS NULL OR bill_date<=$3::date)`, params),
+      ])
+      const salesBase = Number((Number(inv.rows[0].base) + Number(notes.rows[0].base)).toFixed(2))
+      const salesTax = Number((Number(inv.rows[0].tax) + Number(notes.rows[0].tax)).toFixed(2))
+      const purchaseBase = Number(Number(bills.rows[0].base).toFixed(2))
+      const purchaseTax = Number(Number(bills.rows[0].tax).toFixed(2))
+      const net = Number((salesTax - purchaseTax).toFixed(2))
+      res.json({ data: { sales: { base: salesBase, tax: salesTax }, purchases: { base: purchaseBase, tax: purchaseTax }, netVatPayable: net > 0 ? net : 0, netVatCredit: net < 0 ? -net : 0 }, range: { dateFrom, dateTo } })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/reports/pnd-wht', requireMenuAccess('reports', 'purchases'), async (req, res, next) => {
+    try {
+      const { dateFrom, dateTo } = reportRange(req.query)
+      const form = req.query.form ? z.enum(['pnd3', 'pnd53']).parse(req.query.form) : ''
+      const result = await db.query(`SELECT w.cert_number,w.cert_date,w.tax_form,coalesce(w.supplier_snapshot->>'name',s.name) supplier_name,w.supplier_snapshot->>'taxId' supplier_tax_id,w.income_type,w.base_amount,w.wht_rate,w.wht_amount FROM wht_certificates w JOIN suppliers s ON s.id=w.supplier_id WHERE w.company_id=$1 AND w.status<>'void' AND ($2='' OR w.tax_form=$2) AND ($3::date IS NULL OR w.cert_date>=$3::date) AND ($4::date IS NULL OR w.cert_date<=$4::date) ORDER BY w.cert_date,w.cert_number`, [req.context.company_id, form, dateFrom, dateTo])
+      const data = result.rows.map(row => ({ certNumber: row.cert_number, certDate: row.cert_date, taxForm: row.tax_form, supplierName: row.supplier_name, supplierTaxId: row.supplier_tax_id, incomeType: row.income_type, baseAmount: Number(row.base_amount), whtRate: Number(row.wht_rate), whtAmount: Number(row.wht_amount) }))
+      const summary = data.reduce((acc, row) => ({ base: acc.base + row.baseAmount, wht: acc.wht + row.whtAmount, count: acc.count + 1 }), { base: 0, wht: 0, count: 0 })
+      res.json({ data, summary: { base: Number(summary.base.toFixed(2)), wht: Number(summary.wht.toFixed(2)), count: summary.count }, range: { dateFrom, dateTo }, form: form || 'all' })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/invoices/:id/etax-xml', requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const header = await db.query('SELECT * FROM invoices WHERE id=$1 AND company_id=$2', [id, req.context.company_id])
+      if (!header.rowCount) throw Object.assign(new Error('ไม่พบใบแจ้งหนี้'), { status: 404 })
+      const invoice = header.rows[0]
+      if (!invoice.invoice_number) throw Object.assign(new Error('ต้องออกเลขที่ใบกำกับภาษีก่อนสร้าง e-Tax XML'), { status: 409 })
+      const lines = await db.query('SELECT * FROM invoice_items WHERE invoice_id=$1 ORDER BY line_no', [id])
+      const issuer = invoice.issuer_snapshot || {}
+      const customer = invoice.customer_snapshot || {}
+      const amount = new Decimal(String(invoice.subtotal)).minus(String(invoice.discount_total)).plus(String(invoice.shipping_amount))
+      const taxBase = invoice.tax_inclusive ? amount.minus(String(invoice.tax_total)) : amount
+      const xml = buildEtaxInvoiceXml({
+        number: invoice.invoice_number, date: toIsoDate(invoice.invoice_date),
+        seller: { name: issuer.legalName, taxId: issuer.taxId, address: issuer.address, branchId: issuer.branchName ? undefined : '00000' },
+        buyer: { name: customer.name, taxId: customer.taxId, address: customer.address },
+        lines: lines.rows.map(line => ({ description: line.description, quantity: Number(line.quantity), unitPrice: Number(line.unit_price).toFixed(2), amount: Number(line.line_total).toFixed(2) })),
+        subtotal: Number(invoice.subtotal).toFixed(2), discountTotal: Number(invoice.discount_total).toFixed(2), taxBase: taxBase.toFixed(2),
+        taxRate: Number(invoice.tax_rate), taxTotal: Number(invoice.tax_total).toFixed(2), grandTotal: Number(invoice.grand_total).toFixed(2),
+      })
+      res.setHeader('Content-Type', 'application/xml; charset=utf-8')
+      res.setHeader('Content-Disposition', `attachment; filename="etax-${invoice.invoice_number}.xml"`)
+      res.send(xml)
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/reports/ap-aging', requireMenuAccess('reports', 'purchases'), async (req, res, next) => {
+    try {
+      const result = await db.query(`SELECT b.id,b.bill_number,coalesce(b.supplier_snapshot->>'name',s.name) supplier_name,b.due_date,b.bill_date,(b.grand_total - b.paid_amount) outstanding FROM supplier_bills b JOIN suppliers s ON s.id=b.supplier_id WHERE b.company_id=$1 AND b.status IN ('unpaid','partially_paid') AND (b.grand_total - b.paid_amount) > 0 ORDER BY coalesce(b.due_date,b.bill_date)`, [req.context.company_id])
+      const today = new Date(); today.setUTCHours(0, 0, 0, 0)
+      const buckets = { current: 0, d1_30: 0, d31_60: 0, d61_90: 0, d90_plus: 0 }
+      const data = []
+      for (const row of result.rows) {
+        const outstanding = Number(Number(row.outstanding).toFixed(2))
+        const dueIso = toIsoDate(row.due_date || row.bill_date)
+        const days = Math.floor((today - new Date(`${dueIso}T00:00:00.000Z`)) / 86400000)
+        const bucket = days <= 0 ? 'current' : days <= 30 ? 'd1_30' : days <= 60 ? 'd31_60' : days <= 90 ? 'd61_90' : 'd90_plus'
+        buckets[bucket] = Number((buckets[bucket] + outstanding).toFixed(2))
+        data.push({ id: row.id, number: row.bill_number, supplier: row.supplier_name, dueDate: row.due_date, outstanding, daysOverdue: Math.max(0, days), bucket })
+      }
+      res.json({ data, buckets, totalOutstanding: Number(data.reduce((s, r) => s + r.outstanding, 0).toFixed(2)) })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/reports/cash-flow-forecast', requireMenuAccess('reports'), async (req, res, next) => {
+    try {
+      const [invoices, bills] = await Promise.all([
+        db.query(`SELECT due_date, (grand_total + debit_note_total - credit_note_total - paid_amount) outstanding FROM invoices WHERE company_id=$1 AND status IN ('issued','partially_paid') AND (grand_total + debit_note_total - credit_note_total - paid_amount) > 0`, [req.context.company_id]),
+        db.query(`SELECT coalesce(due_date,bill_date) due_date, (grand_total - paid_amount) outstanding FROM supplier_bills WHERE company_id=$1 AND status IN ('unpaid','partially_paid') AND (grand_total - paid_amount) > 0`, [req.context.company_id]),
+      ])
+      const today = new Date(); today.setUTCHours(0, 0, 0, 0)
+      const empty = () => ({ overdue: 0, d0_30: 0, d31_60: 0, d61_90: 0, d90_plus: 0, total: 0 })
+      const bucketize = (rows) => {
+        const acc = empty()
+        for (const row of rows) {
+          const amount = Number(row.outstanding)
+          const days = Math.floor((new Date(`${toIsoDate(row.due_date)}T00:00:00.000Z`) - today) / 86400000)
+          const key = days < 0 ? 'overdue' : days <= 30 ? 'd0_30' : days <= 60 ? 'd31_60' : days <= 90 ? 'd61_90' : 'd90_plus'
+          acc[key] = Number((acc[key] + amount).toFixed(2)); acc.total = Number((acc.total + amount).toFixed(2))
+        }
+        return acc
+      }
+      const ar = bucketize(invoices.rows); const ap = bucketize(bills.rows)
+      const net = {}; for (const k of ['overdue', 'd0_30', 'd31_60', 'd61_90', 'd90_plus', 'total']) net[k] = Number((ar[k] - ap[k]).toFixed(2))
+      res.json({ data: { receivable: ar, payable: ap, net } })
     } catch (error) { next(error) }
   })
 
@@ -2773,7 +2955,7 @@ export function createApp({ db, config, sap }) {
         if (!issuer.rowCount) throw Object.assign(new Error('ไม่พบบริษัทผู้ออกเอกสาร'), { status: 400 })
         const customer = await client.query('SELECT id FROM customers WHERE id=$1 AND company_id=$2 AND active=true', [input.customerId, req.context.company_id])
         if (!customer.rowCount) throw Object.assign(new Error('ไม่พบลูกค้า'), { status: 400, code: 'invalid_reference' })
-        const lines = await validateQuoteProducts(client, req.context.company_id, input.lines, req.context)
+        const lines = await validateQuoteProducts(client, req.context.company_id, input.lines, req.context, input.customer?.id || input.customerId || null)
         rejectUnsupportedTaxCodes(lines)
         const storedLines = lines.map(line => ({ productId: line.productId || null, sku: line.sku || null, description: line.description, quantity: String(line.quantity), unit: line.unit, unitPrice: String(line.unitPrice), discountSteps: line.discountSteps || [] }))
         const result = await client.query(`INSERT INTO recurring_invoice_templates(company_id,name,issuer_company_id,customer_id,lines,tax_rate,tax_inclusive,due_days,interval,next_run_date,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11) RETURNING *`, [req.context.company_id, input.name, issuer.rows[0].id, customer.rows[0].id, JSON.stringify(storedLines), input.taxRate, input.taxInclusive, input.dueDays, input.interval, input.startDate, req.context.user_id])
@@ -2822,6 +3004,430 @@ export function createApp({ db, config, sap }) {
         return results
       })
       res.json({ data: { generated: generated.length, invoices: generated } })
+    } catch (error) { next(error) }
+  })
+
+  // ── Purchase orders + goods receipt + auto-reorder ─────────────────────────
+  app.get('/api/purchase-orders', requireMenuAccess('purchases'), async (req, res, next) => {
+    try {
+      const status = req.query.status ? z.enum(['draft', 'ordered', 'received', 'cancelled']).parse(req.query.status) : ''
+      const result = await db.query(`SELECT p.*,s.name supplier_name FROM purchase_orders p JOIN suppliers s ON s.id=p.supplier_id WHERE p.company_id=$1 AND ($2='' OR p.status::text=$2) ORDER BY p.order_date DESC,p.created_at DESC LIMIT 500`, [req.context.company_id, status])
+      res.json({ data: result.rows.map(poDto), count: result.rowCount })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/purchase-orders/:id', requireMenuAccess('purchases'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const header = await db.query(`SELECT p.*,s.name supplier_name FROM purchase_orders p JOIN suppliers s ON s.id=p.supplier_id WHERE p.id=$1 AND p.company_id=$2`, [id, req.context.company_id])
+      if (!header.rowCount) throw Object.assign(new Error('ไม่พบใบสั่งซื้อ'), { status: 404 })
+      const lines = await db.query(`SELECT pi.*,pr.name product_name,pr.track_stock FROM po_items pi LEFT JOIN products pr ON pr.id=pi.product_id WHERE pi.po_id=$1 ORDER BY line_no`, [id])
+      res.json({ data: { ...poDto(header.rows[0]), lines: lines.rows.map(l => ({ id: l.id, lineNo: l.line_no, productId: l.product_id, sku: l.sku, description: l.description, quantity: Number(l.quantity), unit: l.unit, unitCost: Number(l.unit_cost), lineTotal: Number(l.line_total), trackStock: Boolean(l.track_stock) })) } })
+    } catch (error) { next(error) }
+  })
+
+  const insertPurchaseOrder = async (client, companyId, userId, { supplierRow, orderDateIso, expectedIso, taxRate, note, status, lines }) => {
+    let subtotal = new Decimal(0)
+    for (const line of lines) subtotal = subtotal.plus(new Decimal(String(line.quantity)).mul(String(line.unitCost)).toDecimalPlaces(2))
+    const taxTotal = subtotal.mul(taxRate).div(100).toDecimalPlaces(2)
+    const grand = subtotal.plus(taxTotal)
+    const buddhistYear = new Date(`${orderDateIso}T00:00:00.000Z`).getUTCFullYear() + 543
+    const no = await nextSequence(client, companyId, 'po', String(buddhistYear))
+    const number = `PO-${String(buddhistYear).slice(-2)}-${String(no).padStart(4, '0')}`
+    const po = await client.query(`INSERT INTO purchase_orders(company_id,po_number,supplier_id,supplier_snapshot,order_date,expected_date,status,subtotal,tax_rate,tax_total,grand_total,note,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7::po_status,$8,$9,$10,$11,$12,$13,$13) RETURNING *`, [companyId, number, supplierRow.id, supplierSnapshot(supplierRow), orderDateIso, expectedIso, status, subtotal.toFixed(2), taxRate, taxTotal.toFixed(2), grand.toFixed(2), note || null, userId])
+    let lineNo = 0
+    for (const line of lines) {
+      lineNo += 1
+      await client.query(`INSERT INTO po_items(po_id,line_no,product_id,sku,description,quantity,unit,unit_cost) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, [po.rows[0].id, lineNo, line.productId || null, line.sku || null, line.description, line.quantity, line.unit, line.unitCost])
+    }
+    await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'create','purchase_order',$3,$4)`, [companyId, userId, po.rows[0].id, { poNumber: number, grandTotal: grand.toFixed(2), status }])
+    return { ...po.rows[0], supplier_name: supplierRow.name }
+  }
+
+  app.post('/api/purchase-orders', requireRoles('admin', 'manager'), requireMenuAccess('purchases'), async (req, res, next) => {
+    try {
+      const input = poInput.parse(req.body)
+      const created = await db.transaction(async client => {
+        const supplier = await client.query('SELECT * FROM suppliers WHERE id=$1 AND company_id=$2 AND active=true', [input.supplierId, req.context.company_id])
+        if (!supplier.rowCount) throw Object.assign(new Error('ไม่พบผู้ขายหรือถูกปิดใช้งาน'), { status: 400, code: 'invalid_reference' })
+        const productIds = [...new Set(input.lines.map(l => l.productId).filter(Boolean))]
+        if (productIds.length) {
+          const found = await client.query('SELECT id FROM products WHERE company_id=$1 AND id=ANY($2::uuid[])', [req.context.company_id, productIds])
+          if (found.rowCount !== productIds.length) throw Object.assign(new Error('พบสินค้าที่ไม่อยู่ในบริษัทนี้'), { status: 400, code: 'invalid_reference' })
+        }
+        const orderDateIso = input.orderDate.toISOString().slice(0, 10)
+        const expected = new Date(input.orderDate); expected.setUTCDate(expected.getUTCDate() + input.expectedDays)
+        return insertPurchaseOrder(client, req.context.company_id, req.context.user_id, { supplierRow: supplier.rows[0], orderDateIso, expectedIso: expected.toISOString().slice(0, 10), taxRate: input.taxRate, note: input.note, status: input.status, lines: input.lines })
+      })
+      res.status(201).json({ data: poDto(created) })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/purchase-orders/:id/receive', requireRoles('admin', 'manager'), requireMenuAccess('purchases'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const updated = await db.transaction(async client => {
+        const current = await client.query('SELECT * FROM purchase_orders WHERE id=$1 AND company_id=$2 FOR UPDATE', [id, req.context.company_id])
+        if (!current.rowCount) throw Object.assign(new Error('ไม่พบใบสั่งซื้อ'), { status: 404 })
+        const po = current.rows[0]
+        if (!['draft', 'ordered'].includes(po.status)) throw Object.assign(new Error('รับสินค้าได้เฉพาะใบสั่งซื้อที่ยังไม่รับ'), { status: 409 })
+        const items = await client.query('SELECT * FROM po_items WHERE po_id=$1', [id])
+        for (const item of items.rows) {
+          if (item.product_id) await applyStockMovement(client, { companyId: req.context.company_id, productId: item.product_id, quantity: new Decimal(String(item.quantity)).toFixed(4), type: 'receive', reason: `รับสินค้าตามใบสั่งซื้อ ${po.po_number}`, referenceType: 'purchase_order', referenceId: id, userId: req.context.user_id })
+        }
+        // Record the supplier bill (input VAT) for the received goods.
+        const bill = await client.query(`INSERT INTO supplier_bills(company_id,supplier_id,supplier_snapshot,bill_number,bill_date,description,subtotal,tax_rate,tax_total,grand_total,created_by,updated_by) VALUES($1,$2,$3,$4,current_date,$5,$6,$7,$8,$9,$10,$10) RETURNING *`, [req.context.company_id, po.supplier_id, po.supplier_snapshot, `${po.po_number}-GR`, `รับสินค้าตามใบสั่งซื้อ ${po.po_number}`, po.subtotal, po.tax_rate, po.tax_total, po.grand_total, req.context.user_id])
+        const result = await client.query(`UPDATE purchase_orders SET status='received',received_at=now(),bill_id=$2,version=version+1,updated_by=$3 WHERE id=$1 RETURNING *`, [id, bill.rows[0].id, req.context.user_id])
+        await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'receive','purchase_order',$3,$4)`, [req.context.company_id, req.context.user_id, id, { status: 'received', billId: bill.rows[0].id }])
+        return result.rows[0]
+      })
+      res.json({ data: poDto(updated) })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/purchase-orders/:id/cancel', requireRoles('admin', 'manager'), requireMenuAccess('purchases'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const updated = await db.transaction(async client => {
+        const current = await client.query('SELECT * FROM purchase_orders WHERE id=$1 AND company_id=$2 FOR UPDATE', [id, req.context.company_id])
+        if (!current.rowCount) throw Object.assign(new Error('ไม่พบใบสั่งซื้อ'), { status: 404 })
+        if (current.rows[0].status === 'received') throw Object.assign(new Error('ใบสั่งซื้อที่รับสินค้าแล้วยกเลิกไม่ได้'), { status: 409 })
+        const result = await client.query(`UPDATE purchase_orders SET status='cancelled',version=version+1,updated_by=$2 WHERE id=$1 RETURNING *`, [id, req.context.user_id])
+        return result.rows[0]
+      })
+      res.json({ data: poDto(updated) })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/purchase-orders/auto-reorder', requireRoles('admin', 'manager'), requireMenuAccess('purchases'), async (req, res, next) => {
+    try {
+      const input = z.object({ supplierId: z.string().uuid(), taxRate: decimalInput({ name: 'taxRate', scale: 4, min: 0, max: 100 }).default('7') }).parse(req.body)
+      const created = await db.transaction(async client => {
+        const supplier = await client.query('SELECT * FROM suppliers WHERE id=$1 AND company_id=$2 AND active=true', [input.supplierId, req.context.company_id])
+        if (!supplier.rowCount) throw Object.assign(new Error('ไม่พบผู้ขาย'), { status: 400, code: 'invalid_reference' })
+        const low = await client.query(`SELECT * FROM products WHERE company_id=$1 AND active=true AND track_stock=true AND stock_on_hand <= reorder_point ORDER BY name`, [req.context.company_id])
+        if (!low.rowCount) throw Object.assign(new Error('ไม่มีสินค้าที่ต่ำกว่าจุดสั่งซื้อ'), { status: 409, code: 'nothing_to_reorder' })
+        const lines = low.rows.map(product => {
+          const target = new Decimal(String(product.reorder_point)).mul(2)
+          const suggest = Decimal.max(new Decimal(1), target.minus(String(product.stock_on_hand)))
+          return { productId: product.id, sku: product.sku, description: product.name, quantity: suggest.toFixed(4), unit: product.unit, unitCost: product.cost === null || product.cost === undefined ? '0' : String(product.cost) }
+        })
+        const today = new Date().toISOString().slice(0, 10)
+        return insertPurchaseOrder(client, req.context.company_id, req.context.user_id, { supplierRow: supplier.rows[0], orderDateIso: today, expectedIso: today, taxRate: input.taxRate, note: 'สร้างอัตโนมัติจากสินค้าต่ำกว่าจุดสั่งซื้อ', status: 'draft', lines })
+      })
+      res.status(201).json({ data: poDto(created) })
+    } catch (error) { next(error) }
+  })
+
+  // ── Messaging (LINE / stub) + payment reminders ────────────────────────────
+  const messageDto = row => ({ id: row.id, channel: row.channel, customerId: row.customer_id, recipient: row.recipient, subject: row.subject, body: row.body, refType: row.ref_type, refId: row.ref_id, kind: row.kind, status: row.status, stub: Boolean(row.stub), error: row.error, createdAt: row.created_at, sentAt: row.sent_at })
+  const sendCustomerMessage = async (companyId, userId, m) => {
+    const inserted = await db.query(`INSERT INTO messages(company_id,channel,customer_id,recipient,subject,body,ref_type,ref_id,kind,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`, [companyId, m.channel, m.customerId || null, m.recipient || null, m.subject || null, m.body, m.refType || null, m.refId || null, m.kind || null, userId || null])
+    const outcome = await deliverMessage(config, { channel: m.channel, recipient: m.recipient, body: m.body })
+    const updated = await db.query(`UPDATE messages SET status=$2::message_status,stub=$3,error=$4,sent_at=CASE WHEN $2='sent' THEN now() ELSE NULL END WHERE id=$1 RETURNING *`, [inserted.rows[0].id, outcome.status, outcome.stub || false, outcome.error || null])
+    return updated.rows[0]
+  }
+
+  app.get('/api/messages', requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const limit = parseLimit(req.query.limit, 100, 500)
+      const result = await db.query(`SELECT * FROM messages WHERE company_id=$1 ORDER BY created_at DESC LIMIT $2`, [req.context.company_id, limit])
+      res.json({ data: result.rows.map(messageDto), count: result.rowCount })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/messages/send-document', requireRoles('admin', 'manager', 'sales'), requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const input = z.object({ docType: z.enum(['invoice', 'quotation', 'receipt']), docId: z.string().uuid(), channel: z.enum(['line', 'email']).default('line') }).parse(req.body)
+      const table = { invoice: 'invoices', quotation: 'quotations', receipt: 'receipts' }[input.docType]
+      const numberCol = { invoice: 'invoice_number', quotation: 'quote_number', receipt: 'receipt_number' }[input.docType]
+      const amountCol = { invoice: 'grand_total', quotation: 'grand_total', receipt: 'applied_amount' }[input.docType]
+      const doc = await db.query(`SELECT ${numberCol} number,${amountCol} amount,customer_id,customer_snapshot FROM ${table} WHERE id=$1 AND company_id=$2`, [input.docId, req.context.company_id])
+      if (!doc.rowCount) throw Object.assign(new Error('ไม่พบเอกสาร'), { status: 404 })
+      const customer = doc.rows[0].customer_id ? (await db.query('SELECT * FROM customers WHERE id=$1', [doc.rows[0].customer_id])).rows[0] : null
+      const name = doc.rows[0].customer_snapshot?.name || customer?.name || 'ลูกค้า'
+      const label = { invoice: 'ใบแจ้งหนี้/ใบกำกับภาษี', quotation: 'ใบเสนอราคา', receipt: 'ใบเสร็จรับเงิน' }[input.docType]
+      const body = `เรียน ${name}\n${label} เลขที่ ${doc.rows[0].number || '(ร่าง)'} ยอด ${Number(doc.rows[0].amount).toLocaleString('th-TH', { minimumFractionDigits: 2 })} บาท\nขอบคุณที่ใช้บริการครับ`
+      const recipient = customer?.line_user_id || customer?.phone || name
+      const message = await sendCustomerMessage(req.context.company_id, req.context.user_id, { channel: input.channel, customerId: doc.rows[0].customer_id, recipient, subject: `${label} ${doc.rows[0].number || ''}`.trim(), body, refType: input.docType, refId: input.docId, kind: 'document' })
+      res.status(201).json({ data: messageDto(message) })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/reminders/run', requireRoles('admin', 'manager'), requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const input = z.object({ daysBefore: z.coerce.number().int().min(0).max(60).default(3), channel: z.enum(['line', 'email']).default('line') }).parse(req.body || {})
+      const due = await db.query(`SELECT i.id,i.invoice_number,i.customer_id,i.customer_snapshot,i.due_date,
+          (i.grand_total + i.debit_note_total - i.credit_note_total - i.paid_amount) outstanding,
+          (i.due_date < current_date) overdue
+        FROM invoices i
+        WHERE i.company_id=$1 AND i.status IN ('issued','partially_paid')
+          AND (i.grand_total + i.debit_note_total - i.credit_note_total - i.paid_amount) > 0
+          AND i.due_date <= current_date + $2::int`, [req.context.company_id, input.daysBefore])
+      const sent = []
+      for (const row of due.rows) {
+        const custRow = row.customer_id ? (await db.query('SELECT * FROM customers WHERE id=$1', [row.customer_id])).rows[0] : null
+        const name = row.customer_snapshot?.name || custRow?.name || 'ลูกค้า'
+        const amount = Number(row.outstanding).toLocaleString('th-TH', { minimumFractionDigits: 2 })
+        const body = row.overdue
+          ? `เรียน ${name}\nใบแจ้งหนี้ ${row.invoice_number} เกินกำหนดชำระแล้ว ยอดค้าง ${amount} บาท กรุณาชำระโดยเร็วครับ`
+          : `เรียน ${name}\nใบแจ้งหนี้ ${row.invoice_number} จะครบกำหนดชำระเร็ว ๆ นี้ ยอด ${amount} บาท ขอบคุณครับ`
+        const recipient = custRow?.line_user_id || custRow?.phone || name
+        const message = await sendCustomerMessage(req.context.company_id, req.context.user_id, { channel: input.channel, customerId: row.customer_id, recipient, subject: `แจ้งเตือนชำระเงิน ${row.invoice_number}`, body, refType: 'invoice', refId: row.id, kind: row.overdue ? 'reminder_overdue' : 'reminder_upcoming' })
+        sent.push({ invoiceId: row.id, invoiceNumber: row.invoice_number, overdue: row.overdue, status: message.status })
+      }
+      res.json({ data: { sent: sent.length, overdue: sent.filter(s => s.overdue).length, messages: sent } })
+    } catch (error) { next(error) }
+  })
+
+  // ── Customer portal (PIN session) + payment claims ─────────────────────────
+  const portalCookie = 'finfast_portal'
+  const paymentClaimDto = row => ({ id: row.id, customerId: row.customer_id, customer: row.customer_name, invoiceId: row.invoice_id, invoiceNumber: row.invoice_number, amount: Number(row.amount), claimDate: row.claim_date, reference: row.reference, slipNote: row.slip_note, status: row.status, receiptId: row.receipt_id, reviewNote: row.review_note, createdAt: row.created_at, reviewedAt: row.reviewed_at })
+  const invoicePromptPay = async (companyId, dto) => {
+    if (!(dto.outstanding > 0)) return null
+    const company = await db.query('SELECT promptpay_id FROM companies WHERE id=$1', [companyId])
+    const pid = company.rows[0]?.promptpay_id
+    return pid ? { payload: buildPromptPayPayload(pid, dto.outstanding), amount: dto.outstanding, promptpayId: pid } : null
+  }
+
+  // Staff: enable the portal for a customer and set/reset their PIN.
+  app.post('/api/customers/:id/portal', requireRoles('admin', 'manager'), requireMenuAccess('customers'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const input = z.object({ enabled: z.boolean(), pin: z.string().trim().regex(/^[0-9]{6,12}$/, 'PIN ต้องเป็นตัวเลข 6-12 หลัก').optional() }).parse(req.body)
+      const updated = await db.transaction(async client => {
+        const customer = await client.query('SELECT * FROM customers WHERE id=$1 AND company_id=$2 FOR UPDATE', [id, req.context.company_id])
+        if (!customer.rowCount) throw Object.assign(new Error('ไม่พบข้อมูลลูกค้า'), { status: 404 })
+        let hashClause = ''; const params = [id, req.context.company_id, input.enabled]
+        if (input.pin) { const c = await hashPassword(input.pin); params.push(c.hash, c.salt); hashClause = `,portal_pin_hash=$4,portal_pin_salt=$5` }
+        const result = await client.query(`UPDATE customers SET portal_enabled=$3${hashClause} WHERE id=$1 AND company_id=$2 RETURNING *`, params)
+        if (input.enabled) await client.query('DELETE FROM portal_sessions WHERE customer_id=$1', [id])
+        await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'portal_access','customer',$3,$4)`, [req.context.company_id, req.context.user_id, id, { enabled: input.enabled, pinSet: Boolean(input.pin) }])
+        return result.rows[0]
+      })
+      res.json({ data: { id: updated.id, portalEnabled: updated.portal_enabled, hasPin: Boolean(updated.portal_pin_hash) } })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/portal/login', async (req, res, next) => {
+    try {
+      const input = z.object({ companyCode: z.string().trim().min(2).max(30), customerCode: z.string().trim().min(1).max(40), pin: z.string().min(4).max(12) }).parse(req.body)
+      const result = await db.query(`SELECT c.* FROM customers c JOIN companies co ON co.id=c.company_id WHERE co.company_code=$1 AND c.customer_code=$2 AND c.active=true`, [input.companyCode.toUpperCase(), input.customerCode.toUpperCase()])
+      const customer = result.rows[0]
+      if (!customer || !customer.portal_enabled || !customer.portal_pin_hash) {
+        await verifyPassword(input.pin, decoyCredentials.salt, decoyCredentials.hash)
+        throw Object.assign(new Error('รหัสลูกค้าหรือ PIN ไม่ถูกต้อง'), { status: 401 })
+      }
+      const valid = await verifyPassword(input.pin, customer.portal_pin_salt, customer.portal_pin_hash)
+      if (!valid) throw Object.assign(new Error('รหัสลูกค้าหรือ PIN ไม่ถูกต้อง'), { status: 401 })
+      const token = createSessionToken()
+      const expiresAt = new Date(Date.now() + sessionTtlHours * 3600 * 1000)
+      await db.query(`INSERT INTO portal_sessions(customer_id,company_id,token_hash,expires_at) VALUES($1,$2,$3,$4)`, [customer.id, customer.company_id, hashSessionToken(token), expiresAt])
+      res.setHeader('Set-Cookie', sessionCookie({ name: portalCookie, token, maxAge: sessionTtlHours * 3600, secure: cookieSecure || req.secure }))
+      res.json({ data: { customer: { id: customer.id, code: customer.customer_code, name: customer.name } } })
+    } catch (error) { next(error) }
+  })
+
+  app.use('/api/portal', async (req, _res, next) => {
+    try {
+      if (req.path === '/login') return next()
+      const token = parseCookies(req.headers.cookie)[portalCookie]
+      if (!token) throw Object.assign(new Error('กรุณาเข้าสู่ระบบลูกค้า'), { status: 401 })
+      const result = await db.query(`SELECT s.id session_id,c.* FROM portal_sessions s JOIN customers c ON c.id=s.customer_id WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>now() AND c.portal_enabled=true AND c.active=true`, [hashSessionToken(token)])
+      if (!result.rowCount) throw Object.assign(new Error('เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่'), { status: 401 })
+      req.portal = { customer_id: result.rows[0].id, company_id: result.rows[0].company_id, session_id: result.rows[0].session_id, customer: result.rows[0] }
+      next()
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/portal/me', (req, res) => res.json({ data: { id: req.portal.customer.id, code: req.portal.customer.customer_code, name: req.portal.customer.name, taxId: req.portal.customer.tax_id } }))
+  app.post('/api/portal/logout', async (req, res, next) => {
+    try {
+      await db.query('UPDATE portal_sessions SET revoked_at=now() WHERE id=$1', [req.portal.session_id])
+      res.setHeader('Set-Cookie', sessionCookie({ name: portalCookie, token: '', maxAge: 0, secure: cookieSecure || req.secure }))
+      res.json({ data: { ok: true } })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/portal/invoices', async (req, res, next) => {
+    try {
+      const result = await db.query(`SELECT ${invoiceListColumns('i')} FROM invoices i WHERE i.company_id=$1 AND i.customer_id=$2 AND i.invoice_number IS NOT NULL AND i.status<>'void' ORDER BY i.invoice_date DESC`, [req.portal.company_id, req.portal.customer_id])
+      const data = []
+      for (const row of result.rows) {
+        const dto = invoiceDto(row)
+        data.push({ ...dto, promptPay: await invoicePromptPay(req.portal.company_id, dto) })
+      }
+      res.json({ data })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/portal/statement', async (req, res, next) => {
+    try {
+      const result = await db.query(`SELECT ${invoiceListColumns('i')} FROM invoices i WHERE i.company_id=$1 AND i.customer_id=$2 AND i.invoice_number IS NOT NULL AND i.status<>'void' ORDER BY i.invoice_date`, [req.portal.company_id, req.portal.customer_id])
+      const rows = result.rows.map(invoiceDto)
+      const open = rows.filter(r => r.outstanding > 0)
+      res.json({ data: { summary: { invoiceCount: rows.length, openCount: open.length, totalOutstanding: Number(open.reduce((s, r) => s + r.outstanding, 0).toFixed(2)), overdue: Number(open.filter(r => r.overdue).reduce((s, r) => s + r.outstanding, 0).toFixed(2)) }, invoices: rows } })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/portal/payment-claims', async (req, res, next) => {
+    try {
+      const input = z.object({ invoiceId: z.string().uuid(), amount: decimalInput({ name: 'amount', scale: 2, min: '0.01', max: '1000000000000' }), claimDate: z.iso.date(), reference: z.string().trim().max(255).optional().nullable(), slipNote: z.string().trim().max(2000).optional().nullable() }).parse(req.body)
+      const created = await db.transaction(async client => {
+        const invoice = await client.query(`SELECT id,invoice_number,grand_total,debit_note_total,credit_note_total,paid_amount,status FROM invoices WHERE id=$1 AND company_id=$2 AND customer_id=$3`, [input.invoiceId, req.portal.company_id, req.portal.customer_id])
+        if (!invoice.rowCount) throw Object.assign(new Error('ไม่พบใบแจ้งหนี้ของท่าน'), { status: 404 })
+        if (!['issued', 'partially_paid'].includes(invoice.rows[0].status)) throw Object.assign(new Error('ใบแจ้งหนี้นี้ไม่สามารถแจ้งชำระได้'), { status: 409 })
+        const outstanding = new Decimal(String(invoice.rows[0].grand_total)).plus(String(invoice.rows[0].debit_note_total)).minus(String(invoice.rows[0].credit_note_total)).minus(String(invoice.rows[0].paid_amount))
+        if (new Decimal(input.amount).gt(outstanding)) throw Object.assign(new Error(`ยอดแจ้งชำระเกินยอดคงค้าง (${outstanding.toFixed(2)} บาท)`), { status: 400, code: 'overpayment' })
+        const result = await client.query(`INSERT INTO payment_claims(company_id,customer_id,invoice_id,amount,claim_date,reference,slip_note) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *`, [req.portal.company_id, req.portal.customer_id, input.invoiceId, input.amount, input.claimDate, input.reference || null, input.slipNote || null])
+        return result.rows[0]
+      })
+      res.status(201).json({ data: { id: created.id, status: created.status, amount: Number(created.amount) } })
+    } catch (error) { next(error) }
+  })
+
+  // Staff: review payment claims.
+  app.get('/api/payment-claims', requireRoles('admin', 'manager'), requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const status = req.query.status ? z.enum(['pending', 'approved', 'rejected']).parse(req.query.status) : 'pending'
+      const result = await db.query(`SELECT pc.*,c.name customer_name,i.invoice_number FROM payment_claims pc JOIN customers c ON c.id=pc.customer_id JOIN invoices i ON i.id=pc.invoice_id WHERE pc.company_id=$1 AND pc.status=$2 ORDER BY pc.created_at DESC LIMIT 500`, [req.context.company_id, status])
+      res.json({ data: result.rows.map(paymentClaimDto), count: result.rowCount })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/payment-claims/:id/reject', requireRoles('admin', 'manager'), requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const { note } = z.object({ note: z.string().trim().max(500).optional().default('') }).parse(req.body || {})
+      const result = await db.query(`UPDATE payment_claims SET status='rejected',reviewed_by=$2,reviewed_at=now(),review_note=$3 WHERE id=$1 AND company_id=$4 AND status='pending' RETURNING *`, [id, req.context.user_id, note || null, req.context.company_id])
+      if (!result.rowCount) throw Object.assign(new Error('ไม่พบรายการแจ้งชำระที่รอตรวจสอบ'), { status: 404 })
+      res.json({ data: { id, status: 'rejected' } })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/payment-claims/:id/approve', requireRoles('admin', 'manager'), requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const result = await db.transaction(async client => {
+        const claimResult = await client.query('SELECT * FROM payment_claims WHERE id=$1 AND company_id=$2 FOR UPDATE', [id, req.context.company_id])
+        if (!claimResult.rowCount) throw Object.assign(new Error('ไม่พบรายการแจ้งชำระ'), { status: 404 })
+        const claim = claimResult.rows[0]
+        if (claim.status !== 'pending') throw Object.assign(new Error('รายการนี้ถูกตรวจสอบไปแล้ว'), { status: 409 })
+        const invoiceResult = await client.query('SELECT * FROM invoices WHERE id=$1 AND company_id=$2 FOR UPDATE', [claim.invoice_id, req.context.company_id])
+        const invoice = invoiceResult.rows[0]
+        if (!['issued', 'partially_paid'].includes(invoice.status)) throw Object.assign(new Error('ใบแจ้งหนี้ไม่อยู่ในสถานะที่รับชำระได้'), { status: 409 })
+        const owed = new Decimal(String(invoice.grand_total)).plus(String(invoice.debit_note_total || 0)).minus(String(invoice.credit_note_total || 0))
+        const outstanding = owed.minus(String(invoice.paid_amount))
+        const applied = new Decimal(String(claim.amount))
+        if (applied.gt(outstanding)) throw Object.assign(new Error(`ยอดเกินยอดคงค้าง (${outstanding.toFixed(2)} บาท)`), { status: 400, code: 'overpayment' })
+        const invoiceSnapshot = { invoiceNumber: invoice.invoice_number, invoiceDate: invoice.invoice_date, grandTotal: Number(invoice.grand_total), subtotal: Number(invoice.subtotal), discountTotal: Number(invoice.discount_total), shippingAmount: Number(invoice.shipping_amount), taxRate: Number(invoice.tax_rate), taxTotal: Number(invoice.tax_total), taxInclusive: Boolean(invoice.tax_inclusive) }
+        const issued = await client.query('SELECT * FROM issue_receipt_number($1,$2,$3::date)', [req.context.company_id, invoice.issuer_company_id, toIsoDate(claim.claim_date)])
+        const number = issued.rows[0].document_number
+        const title = req.context.job_title || ROLE_TITLE_TH[req.context.user_role] || 'ผู้รับเงิน'
+        const receipt = await client.query(`INSERT INTO receipts(company_id,receipt_number,issuer_company_id,issuer_snapshot,customer_id,customer_snapshot,invoice_id,invoice_snapshot,receipt_date,payment_method,payment_reference,applied_amount,withholding_tax_rate,withholding_tax_amount,net_amount,note,sales_person_name,sales_person_title,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'transfer',$10,$11,0,0,$11,$12,$13,$14,$15,$15) RETURNING *`, [req.context.company_id, number, invoice.issuer_company_id, invoice.issuer_snapshot, invoice.customer_id, invoice.customer_snapshot, invoice.id, invoiceSnapshot, toIsoDate(claim.claim_date), claim.reference || null, applied.toFixed(2), `อนุมัติจากการแจ้งชำระผ่าน portal`, req.context.display_name, title, req.context.user_id])
+        const newPaid = new Decimal(String(invoice.paid_amount)).plus(applied)
+        const newStatus = newPaid.gte(owed) ? 'paid' : 'partially_paid'
+        await client.query(`UPDATE invoices SET paid_amount=$2,status=$3::invoice_status,version=version+1,updated_by=$4 WHERE id=$1`, [invoice.id, newPaid.toFixed(2), newStatus, req.context.user_id])
+        await client.query(`INSERT INTO invoice_status_history(invoice_id,from_status,to_status,note,changed_by) VALUES($1,$2,$3,$4,$5)`, [invoice.id, invoice.status, newStatus, `รับชำระ ${applied.toFixed(2)} บาท (ใบเสร็จ ${number} จาก portal)`, req.context.user_id])
+        await client.query(`INSERT INTO receipt_status_history(receipt_id,to_status,note,changed_by) VALUES($1,'issued',$2,$3)`, [receipt.rows[0].id, `ออกใบเสร็จ ${number}`, req.context.user_id])
+        await client.query(`UPDATE payment_claims SET status='approved',receipt_id=$2,reviewed_by=$3,reviewed_at=now() WHERE id=$1`, [id, receipt.rows[0].id, req.context.user_id])
+        await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'approve_payment_claim','receipt',$3,$4)`, [req.context.company_id, req.context.user_id, receipt.rows[0].id, { claimId: id, receiptNumber: number, applied: applied.toFixed(2) }])
+        return { receipt: receipt.rows[0], number }
+      })
+      res.status(201).json({ data: { claimId: id, status: 'approved', receiptNumber: result.number, receiptId: result.receipt.id } })
+    } catch (error) { next(error) }
+  })
+
+  // ── Contract pricing + quote follow-up + shareable accept link ─────────────
+  app.get('/api/customers/:id/prices', requireMenuAccess('customers'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const result = await db.query(`SELECT cp.product_id,cp.price,p.sku,p.name,p.unit,p.price catalog_price FROM customer_prices cp JOIN products p ON p.id=cp.product_id WHERE cp.company_id=$1 AND cp.customer_id=$2 ORDER BY p.name`, [req.context.company_id, id])
+      res.json({ data: result.rows.map(r => ({ productId: r.product_id, sku: r.sku, name: r.name, unit: r.unit, price: Number(r.price), catalogPrice: r.catalog_price === null ? null : Number(r.catalog_price) })) })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/customers/:id/prices', requireRoles('admin', 'manager'), requireMenuAccess('customers'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const input = z.object({ productId: z.string().uuid(), price: decimalInput({ name: 'price', scale: 4, min: 0, max: '1000000000000' }) }).parse(req.body)
+      const saved = await db.transaction(async client => {
+        const customer = await client.query('SELECT id FROM customers WHERE id=$1 AND company_id=$2', [id, req.context.company_id])
+        if (!customer.rowCount) throw Object.assign(new Error('ไม่พบข้อมูลลูกค้า'), { status: 404 })
+        const product = await client.query('SELECT id FROM products WHERE id=$1 AND company_id=$2', [input.productId, req.context.company_id])
+        if (!product.rowCount) throw Object.assign(new Error('ไม่พบสินค้า'), { status: 400, code: 'invalid_reference' })
+        const result = await client.query(`INSERT INTO customer_prices(company_id,customer_id,product_id,price,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$5) ON CONFLICT(company_id,customer_id,product_id) DO UPDATE SET price=EXCLUDED.price,updated_by=EXCLUDED.updated_by,updated_at=now() RETURNING *`, [req.context.company_id, id, input.productId, input.price, req.context.user_id])
+        return result.rows[0]
+      })
+      res.status(201).json({ data: { productId: saved.product_id, price: Number(saved.price) } })
+    } catch (error) { next(error) }
+  })
+
+  app.delete('/api/customers/:id/prices/:productId', requireRoles('admin', 'manager'), requireMenuAccess('customers'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id); const productId = uuid.parse(req.params.productId)
+      await db.query('DELETE FROM customer_prices WHERE company_id=$1 AND customer_id=$2 AND product_id=$3', [req.context.company_id, id, productId])
+      res.json({ data: { removed: true } })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/reports/quote-followup', requireMenuAccess('reports', 'quotes'), async (req, res, next) => {
+    try {
+      const days = z.coerce.number().int().min(0).max(365).default(7).parse(req.query.daysBefore ?? 7)
+      const result = await db.query(`SELECT ${quotationListColumns('q')},c.name customer_name,q.accepted_at FROM quotations q JOIN customers c ON c.id=q.customer_id
+        WHERE q.company_id=$1 AND q.status IN ('approved','sent')
+          AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.source_quotation_id=q.id AND i.status<>'void')
+          AND q.valid_until <= current_date + $2::int
+        ORDER BY q.valid_until`, [req.context.company_id, days])
+      const today = new Date(); today.setUTCHours(0, 0, 0, 0)
+      const data = result.rows.map(row => {
+        const dto = quoteDto(row)
+        const daysToExpiry = Math.floor((new Date(`${toIsoDate(row.valid_until)}T00:00:00.000Z`) - today) / 86400000)
+        return { id: dto.id, number: dto.number, customer: dto.customer, total: dto.total, status: dto.status, validUntil: row.valid_until, daysToExpiry, expired: daysToExpiry < 0, accepted: Boolean(row.accepted_at) }
+      })
+      res.json({ data, count: data.length })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/quotations/:id/share', requireRoles('admin', 'manager', 'sales'), requireMenuAccess('quotes'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const token = await db.transaction(async client => {
+        const q = await client.query('SELECT id,accept_token,created_by FROM quotations WHERE id=$1 AND company_id=$2 FOR UPDATE', [id, req.context.company_id])
+        if (!q.rowCount) throw Object.assign(new Error('ไม่พบใบเสนอราคา'), { status: 404 })
+        if (req.context.user_role === 'sales' && q.rows[0].created_by !== req.context.user_id) throw Object.assign(new Error('แชร์ได้เฉพาะเอกสารที่ตนเองสร้าง'), { status: 403 })
+        if (q.rows[0].accept_token) return q.rows[0].accept_token
+        const gen = await client.query('UPDATE quotations SET accept_token=gen_random_uuid() WHERE id=$1 RETURNING accept_token', [id])
+        return gen.rows[0].accept_token
+      })
+      res.json({ data: { token, url: `${config.PUBLIC_BASE_URL || ''}/quote/${token}` } })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/public/quotations/:token', async (req, res, next) => {
+    try {
+      const token = uuid.parse(req.params.token)
+      const header = await db.query(`SELECT q.*,c.name customer_name FROM quotations q JOIN customers c ON c.id=q.customer_id WHERE q.accept_token=$1`, [token])
+      if (!header.rowCount) throw Object.assign(new Error('ไม่พบใบเสนอราคา'), { status: 404 })
+      const row = header.rows[0]
+      const lines = await db.query('SELECT * FROM quotation_items WHERE quotation_id=$1 ORDER BY line_no', [row.id])
+      const issuer = await hydrateIssuerSnapshot(db, row.company_id, row.issuer_snapshot)
+      res.json({ data: {
+        number: row.base_quote_number || row.quote_number, date: row.quote_date, validUntil: row.valid_until, status: row.status, acceptedAt: row.accepted_at,
+        customer: row.customer_snapshot || { name: row.customer_name }, issuer,
+        lines: lines.rows.map(l => ({ description: l.description, quantity: Number(l.quantity), unit: l.unit, unitPrice: Number(l.unit_price), lineTotal: Number(l.line_total) })),
+        subtotal: Number(row.subtotal), discountTotal: Number(row.discount_total), taxRate: Number(row.tax_rate), taxTotal: Number(row.tax_total), grandTotal: Number(row.grand_total),
+      } })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/public/quotations/:token/accept', async (req, res, next) => {
+    try {
+      const token = uuid.parse(req.params.token)
+      const result = await db.query(`UPDATE quotations SET accepted_at=coalesce(accepted_at,now()),accepted_via='link' WHERE accept_token=$1 AND status IN ('approved','sent') RETURNING id,accepted_at`, [token])
+      if (!result.rowCount) throw Object.assign(new Error('ใบเสนอราคานี้ยังไม่พร้อมให้ยอมรับ (ต้องเป็นสถานะอนุมัติหรือส่งแล้ว)'), { status: 409 })
+      await db.query(`INSERT INTO audit_logs(company_id,action,entity_type,entity_id,after_data) SELECT company_id,'accept_quotation','quotation',id,'{"via":"link"}'::jsonb FROM quotations WHERE id=$1`, [result.rows[0].id])
+      res.json({ data: { acceptedAt: result.rows[0].accepted_at } })
     } catch (error) { next(error) }
   })
 

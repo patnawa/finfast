@@ -33,6 +33,10 @@ export default function ReportsCenter({ notify, backendOnline }) {
   const [inputVat, setInputVat] = useState(null);
   const [analytics, setAnalytics] = useState(null);
   const [lowStock, setLowStock] = useState(null);
+  const [cashflow, setCashflow] = useState(null);
+  const [apAging, setApAging] = useState(null);
+  const [pp30, setPp30] = useState(null);
+  const [followup, setFollowup] = useState(null);
   const [customers, setCustomers] = useState([]);
   const [statementCustomer, setStatementCustomer] = useState("");
   const [statement, setStatement] = useState(null);
@@ -53,6 +57,10 @@ export default function ReportsCenter({ notify, backendOnline }) {
       else if (tab === "inputvat") setInputVat(await api.inputVatReport({ dateFrom, dateTo }));
       else if (tab === "analytics") setAnalytics((await api.salesAnalytics({ dateFrom, dateTo })).data);
       else if (tab === "lowstock") setLowStock(await api.lowStock());
+      else if (tab === "cashflow") setCashflow((await api.cashFlowForecast()).data);
+      else if (tab === "apaging") setApAging(await api.apAging());
+      else if (tab === "pp30") setPp30((await api.pp30({ dateFrom, dateTo })).data);
+      else if (tab === "followup") setFollowup((await api.quoteFollowup(30)).data);
       else if (tab === "statement") setCustomers((await api.customers()).data);
     } catch (error) {
       notify(error.message);
@@ -92,7 +100,7 @@ export default function ReportsCenter({ notify, backendOnline }) {
   return (
     <div className="panel">
       <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
-        {[["dashboard", "สรุปการเงิน"], ["aging", "ลูกหนี้คงค้าง"], ["vat", "ภาษีขาย (ภ.พ.30)"], ["inputvat", "ภาษีซื้อ"], ["netvat", "ภาษีสุทธิ"], ["analytics", "วิเคราะห์การขาย"], ["lowstock", "สินค้าใกล้หมด"], ["statement", "ใบแจ้งยอดลูกค้า"]].map(([id, label]) => (
+        {[["dashboard", "สรุปการเงิน"], ["cashflow", "กระแสเงินสด"], ["aging", "ลูกหนี้คงค้าง"], ["apaging", "เจ้าหนี้คงค้าง"], ["pp30", "ภ.พ.30"], ["inputvat", "ภาษีซื้อ"], ["analytics", "วิเคราะห์การขาย"], ["followup", "ติดตามใบเสนอราคา"], ["lowstock", "สินค้าใกล้หมด"], ["statement", "ใบแจ้งยอดลูกค้า"]].map(([id, label]) => (
           <button key={id} className={tab === id ? "primary-button compact" : "icon-text"} onClick={() => setTab(id)}>
             {label}
           </button>
@@ -185,11 +193,65 @@ export default function ReportsCenter({ notify, backendOnline }) {
         </>
       )}
 
-      {(tab === "inputvat" || tab === "netvat" || tab === "analytics") && (
+      {(tab === "inputvat" || tab === "netvat" || tab === "analytics" || tab === "pp30") && (
         <div style={{ display: "flex", gap: 10, alignItems: "flex-end", flexWrap: "wrap", marginBottom: 14 }}>
           <label>ตั้งแต่<input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} style={{ display: "block" }} /></label>
           <label>ถึง<input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} style={{ display: "block" }} /></label>
           <button className="primary-button compact" onClick={refresh}><BarChart3 size={16} /> ออกรายงาน</button>
+        </div>
+      )}
+
+      {tab === "cashflow" && cashflow && (
+        <div style={{ overflowX: "auto" }}>
+          <table className="data-table" style={{ width: "100%", minWidth: 640 }}>
+            <thead><tr><th>ช่วงเวลา</th><th style={{ textAlign: "right" }}>รับ (ลูกหนี้)</th><th style={{ textAlign: "right" }}>จ่าย (เจ้าหนี้)</th><th style={{ textAlign: "right" }}>สุทธิ</th></tr></thead>
+            <tbody>
+              {[["overdue", "เกินกำหนด"], ["d0_30", "ภายใน 30 วัน"], ["d31_60", "31-60 วัน"], ["d61_90", "61-90 วัน"], ["d90_plus", "เกิน 90 วัน"], ["total", "รวม"]].map(([k, label]) => (
+                <tr key={k} style={k === "total" ? { fontWeight: 700, borderTop: "2px solid #e2e8f0" } : {}}>
+                  <td>{label}</td><td style={{ textAlign: "right", color: "#16a34a" }}>{money(cashflow.receivable[k])}</td>
+                  <td style={{ textAlign: "right", color: "#dc2626" }}>{money(cashflow.payable[k])}</td>
+                  <td style={{ textAlign: "right", color: cashflow.net[k] >= 0 ? "#16a34a" : "#dc2626" }}>{money(cashflow.net[k])}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {tab === "apaging" && apAging && (
+        <>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 16 }}>
+            {Object.entries(bucketLabels).map(([key, label]) => (
+              <div key={key} style={{ flex: 1, minWidth: 140, background: "rgba(148,163,184,0.1)", borderRadius: 12, padding: 12 }}><div style={{ fontSize: 12, color: "#64748b" }}>{label}</div><strong style={{ fontSize: 18 }}>{money(apAging.buckets[key] || 0)}</strong></div>
+            ))}
+          </div>
+          <div style={{ overflowX: "auto" }}>
+            <table className="data-table" style={{ width: "100%", minWidth: 560 }}>
+              <thead><tr><th>เลขที่บิล</th><th>ผู้ขาย</th><th>ครบกำหนด</th><th style={{ textAlign: "right" }}>คงค้าง</th><th style={{ textAlign: "right" }}>เกิน (วัน)</th></tr></thead>
+              <tbody>{apAging.data.map((r) => (<tr key={r.id}><td style={{ fontWeight: 600 }}>{r.number}</td><td>{r.supplier}</td><td>{thaiDate(r.dueDate)}</td><td style={{ textAlign: "right" }}>{money(r.outstanding)}</td><td style={{ textAlign: "right", color: r.daysOverdue > 0 ? "#dc2626" : "#94a3b8" }}>{r.daysOverdue || "-"}</td></tr>))}{!apAging.data.length && <tr><td colSpan={5} style={{ textAlign: "center", padding: 28, color: "#94a3b8" }}>ไม่มีเจ้าหนี้คงค้าง</td></tr>}</tbody>
+            </table>
+          </div>
+          <p style={{ marginTop: 10, fontWeight: 600 }}>รวมค้างจ่าย: {money(apAging.totalOutstanding)} ฿</p>
+        </>
+      )}
+
+      {tab === "pp30" && pp30 && (
+        <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+          <Card icon={TrendingUp} label="ยอดขาย · ภาษีขาย" value={`${money(pp30.sales.tax)} ฿`} tone="#2563eb" sub={`ฐาน ${money(pp30.sales.base)} ฿`} />
+          <Card icon={FileText} label="ยอดซื้อ · ภาษีซื้อ" value={`${money(pp30.purchases.tax)} ฿`} tone="#16a34a" sub={`ฐาน ${money(pp30.purchases.base)} ฿`} />
+          <Card icon={Wallet} label={pp30.netVatPayable > 0 ? "ภาษีที่ต้องชำระ (ภ.พ.30)" : "ภาษียกไป/ขอคืน"} value={`${money(pp30.netVatPayable > 0 ? pp30.netVatPayable : pp30.netVatCredit)} ฿`} tone={pp30.netVatPayable > 0 ? "#dc2626" : "#16a34a"} />
+        </div>
+      )}
+
+      {tab === "followup" && followup && (
+        <div style={{ overflowX: "auto" }}>
+          <table className="data-table" style={{ width: "100%", minWidth: 560 }}>
+            <thead><tr><th>เลขที่</th><th>ลูกค้า</th><th style={{ textAlign: "right" }}>ยอด</th><th>ครบยืนราคา</th><th>เหลือ (วัน)</th><th>สถานะ</th></tr></thead>
+            <tbody>
+              {followup.map((q) => (<tr key={q.id}><td style={{ fontWeight: 600 }}>{q.number}</td><td>{q.customer}</td><td style={{ textAlign: "right" }}>{money(q.total)}</td><td>{thaiDate(q.validUntil)}</td><td style={{ color: q.expired ? "#dc2626" : "#d97706" }}>{q.expired ? "หมดอายุ" : q.daysToExpiry}</td><td>{q.accepted ? "ลูกค้ายอมรับแล้ว" : "รอติดตาม"}</td></tr>))}
+              {!followup.length && <tr><td colSpan={6} style={{ textAlign: "center", padding: 28, color: "#94a3b8" }}>ไม่มีใบเสนอราคาที่ต้องติดตาม</td></tr>}
+            </tbody>
+          </table>
         </div>
       )}
 
