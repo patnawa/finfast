@@ -1,12 +1,12 @@
 export const MENU_IDS = [
-  'dashboard', 'quotes', 'invoices', 'receipts', 'reports', 'customers', 'catalog', 'shipping', 'import',
+  'dashboard', 'quotes', 'invoices', 'receipts', 'purchases', 'reports', 'customers', 'catalog', 'shipping', 'import',
   'approvals', 'history', 'users', 'login-activity', 'audit', 'company', 'settings',
 ]
 
 export const ROLE_MENU_ACCESS = {
   admin: [...MENU_IDS],
   manager: [
-    'dashboard', 'quotes', 'invoices', 'receipts', 'reports', 'customers', 'catalog', 'shipping', 'import',
+    'dashboard', 'quotes', 'invoices', 'receipts', 'purchases', 'reports', 'customers', 'catalog', 'shipping', 'import',
     'approvals', 'history', 'users', 'login-activity', 'company',
   ],
   sales: ['dashboard', 'quotes', 'customers', 'catalog', 'shipping', 'history'],

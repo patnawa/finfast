@@ -96,6 +96,7 @@ import { paginateQuotationLines } from "./quotation-pages";
 const ImportCenter = lazy(() => import("./pages/ImportCenter.jsx"));
 const BillingCenter = lazy(() => import("./pages/BillingCenter.jsx"));
 const ReportsCenter = lazy(() => import("./pages/ReportsCenter.jsx"));
+const PurchasesCenter = lazy(() => import("./pages/PurchasesCenter.jsx"));
 
 // SAP Business One stays wired up on the server (client, outbox worker, columns,
 // audit trail) but the integration is switched off, so every sync surface reads
@@ -160,6 +161,7 @@ const rolePages = {
     "quotes",
     "invoices",
     "receipts",
+    "purchases",
     "reports",
     "customers",
     "catalog",
@@ -178,6 +180,7 @@ const rolePages = {
     "quotes",
     "invoices",
     "receipts",
+    "purchases",
     "reports",
     "customers",
     "catalog",
@@ -513,7 +516,8 @@ function App() {
     quotes: ["ใบเสนอราคา", "สร้างและจัดการเอกสารเสนอราคา"],
     invoices: ["ใบแจ้งหนี้ / ใบกำกับภาษี", "ออกใบแจ้งหนี้ ใบลดหนี้/เพิ่มหนี้ ติดตามการชำระเงิน"],
     receipts: ["ใบเสร็จรับเงิน", "บันทึกการรับชำระและออกใบเสร็จ · ใบรับรองหัก ณ ที่จ่าย"],
-    reports: ["รายงานการเงิน", "ภาษีขาย (ภ.พ.30) · ลูกหนี้คงค้าง · สรุปการเงิน"],
+    purchases: ["จัดซื้อ / เจ้าหนี้", "ผู้ขาย · บิลซื้อ (ภาษีซื้อ) · หนังสือรับรองหัก ณ ที่จ่าย"],
+    reports: ["รายงานการเงิน", "ภ.พ.30 · ภาษีซื้อ-ขายสุทธิ · ลูกหนี้ · วิเคราะห์การขาย"],
     customers: [
       "ข้อมูลลูกค้า",
       `${customers.length.toLocaleString("th-TH")} รายชื่อในฐานข้อมูล`,
@@ -1099,6 +1103,11 @@ function App() {
           {page === "reports" && (
             <Suspense fallback={<div className="panel-loading"><div className="spinner" />กำลังโหลดรายงาน...</div>}>
               <ReportsCenter notify={notify} backendOnline={backendOnline} />
+            </Suspense>
+          )}
+          {page === "purchases" && (
+            <Suspense fallback={<div className="panel-loading"><div className="spinner" />กำลังโหลด...</div>}>
+              <PurchasesCenter notify={notify} backendOnline={backendOnline} currentUser={currentUser} />
             </Suspense>
           )}
         </main>
@@ -7071,6 +7080,10 @@ const emptyManualProduct = {
   thickness: "",
   unit: "ชิ้น",
   price: "",
+  cost: "",
+  trackStock: false,
+  reorderPoint: "",
+  initialStock: "",
 };
 
 const emptyShippingRate = {
@@ -7455,6 +7468,10 @@ function Catalog({ catalog, backendOnline, canCreate, onCreate, notify }) {
         pn: form.pn || null,
         thickness: form.thickness || null,
         price: Number(form.price),
+        cost: form.cost === "" || form.cost === null ? null : Number(form.cost),
+        trackStock: Boolean(form.trackStock),
+        reorderPoint: form.reorderPoint === "" ? 0 : Number(form.reorderPoint),
+        initialStock: form.initialStock === "" ? 0 : Number(form.initialStock),
       });
       setForm({ ...emptyManualProduct });
       setFormOpen(false);
@@ -7853,7 +7870,7 @@ function Catalog({ catalog, backendOnline, canCreate, onCreate, notify }) {
                     ))}
                 </datalist>
               </label>
-              <label className="field span-2">
+              <label className="field">
                 <span>ราคาต่อหน่วย (บาท) *</span>
                 <input
                   required
@@ -7866,6 +7883,57 @@ function Catalog({ catalog, backendOnline, canCreate, onCreate, notify }) {
                   }
                 />
               </label>
+              <label className="field">
+                <span>ต้นทุนต่อหน่วย (บาท)</span>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={form.cost}
+                  placeholder="สำหรับคำนวณกำไร"
+                  onChange={(event) =>
+                    setForm({ ...form, cost: event.target.value })
+                  }
+                />
+              </label>
+              <label className="field checkbox-field" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={form.trackStock}
+                  onChange={(event) =>
+                    setForm({ ...form, trackStock: event.target.checked })
+                  }
+                />
+                <span>ติดตามสต๊อกสินค้า</span>
+              </label>
+              {form.trackStock && (
+                <>
+                  <label className="field">
+                    <span>สต๊อกเริ่มต้น</span>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.0001"
+                      value={form.initialStock}
+                      onChange={(event) =>
+                        setForm({ ...form, initialStock: event.target.value })
+                      }
+                    />
+                  </label>
+                  <label className="field">
+                    <span>จุดสั่งซื้อ (reorder)</span>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.0001"
+                      value={form.reorderPoint}
+                      onChange={(event) =>
+                        setForm({ ...form, reorderPoint: event.target.value })
+                      }
+                    />
+                  </label>
+                </>
+              )}
             </div>
             <div className="modal-actions">
               <button

@@ -29,26 +29,41 @@ export default function ReportsCenter({ notify, backendOnline }) {
   const [dashboard, setDashboard] = useState(null);
   const [aging, setAging] = useState(null);
   const [vat, setVat] = useState(null);
+  const [netVat, setNetVat] = useState(null);
+  const [inputVat, setInputVat] = useState(null);
+  const [analytics, setAnalytics] = useState(null);
+  const [lowStock, setLowStock] = useState(null);
+  const [customers, setCustomers] = useState([]);
+  const [statementCustomer, setStatementCustomer] = useState("");
+  const [statement, setStatement] = useState(null);
   const [dateFrom, setDateFrom] = useState(firstOfMonth());
   const [dateTo, setDateTo] = useState(dateInput(new Date()));
   const [loading, setLoading] = useState(false);
 
-  const loadDashboard = async () => setDashboard((await api.billingDashboard()).data);
-  const loadAging = async () => setAging(await api.arAging());
   const loadVat = async () => setVat(await api.outputVatReport({ dateFrom, dateTo }));
 
   const refresh = async () => {
     if (!backendOnline) return;
     setLoading(true);
     try {
-      if (tab === "dashboard") await loadDashboard();
-      else if (tab === "aging") await loadAging();
-      else await loadVat();
+      if (tab === "dashboard") setDashboard((await api.billingDashboard()).data);
+      else if (tab === "aging") setAging(await api.arAging());
+      else if (tab === "vat") await loadVat();
+      else if (tab === "netvat") setNetVat((await api.vatSummary({ dateFrom, dateTo })).data);
+      else if (tab === "inputvat") setInputVat(await api.inputVatReport({ dateFrom, dateTo }));
+      else if (tab === "analytics") setAnalytics((await api.salesAnalytics({ dateFrom, dateTo })).data);
+      else if (tab === "lowstock") setLowStock(await api.lowStock());
+      else if (tab === "statement") setCustomers((await api.customers()).data);
     } catch (error) {
       notify(error.message);
     } finally {
       setLoading(false);
     }
+  };
+  const loadStatement = async (id) => {
+    setStatementCustomer(id);
+    if (!id) { setStatement(null); return; }
+    try { setStatement((await api.customerStatement(id)).data); } catch (error) { notify(error.message); }
   };
 
   useEffect(() => {
@@ -77,7 +92,7 @@ export default function ReportsCenter({ notify, backendOnline }) {
   return (
     <div className="panel">
       <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
-        {[["dashboard", "สรุปการเงิน"], ["aging", "ลูกหนี้คงค้าง"], ["vat", "ภาษีขาย (ภ.พ.30)"]].map(([id, label]) => (
+        {[["dashboard", "สรุปการเงิน"], ["aging", "ลูกหนี้คงค้าง"], ["vat", "ภาษีขาย (ภ.พ.30)"], ["inputvat", "ภาษีซื้อ"], ["netvat", "ภาษีสุทธิ"], ["analytics", "วิเคราะห์การขาย"], ["lowstock", "สินค้าใกล้หมด"], ["statement", "ใบแจ้งยอดลูกค้า"]].map(([id, label]) => (
           <button key={id} className={tab === id ? "primary-button compact" : "icon-text"} onClick={() => setTab(id)}>
             {label}
           </button>
@@ -169,6 +184,107 @@ export default function ReportsCenter({ notify, backendOnline }) {
           )}
         </>
       )}
+
+      {(tab === "inputvat" || tab === "netvat" || tab === "analytics") && (
+        <div style={{ display: "flex", gap: 10, alignItems: "flex-end", flexWrap: "wrap", marginBottom: 14 }}>
+          <label>ตั้งแต่<input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} style={{ display: "block" }} /></label>
+          <label>ถึง<input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} style={{ display: "block" }} /></label>
+          <button className="primary-button compact" onClick={refresh}><BarChart3 size={16} /> ออกรายงาน</button>
+        </div>
+      )}
+
+      {tab === "inputvat" && inputVat && (
+        <>
+          <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 14 }}>
+            <Card icon={FileText} label="มูลค่าซื้อ" value={`${money(inputVat.summary.taxBase)} ฿`} tone="#2563eb" sub={`${inputVat.summary.count} รายการ`} />
+            <Card icon={TrendingUp} label="ภาษีซื้อ (input VAT)" value={`${money(inputVat.summary.taxAmount)} ฿`} tone="#16a34a" />
+          </div>
+          <div style={{ overflowX: "auto" }}>
+            <table className="data-table" style={{ width: "100%", minWidth: 640 }}>
+              <thead><tr><th>วันที่</th><th>เลขที่บิล</th><th>ผู้ขาย</th><th>เลขผู้เสียภาษี</th><th style={{ textAlign: "right" }}>มูลค่า</th><th style={{ textAlign: "right" }}>ภาษีซื้อ</th></tr></thead>
+              <tbody>
+                {inputVat.data.map((row, i) => (<tr key={i}><td>{thaiDate(row.date)}</td><td style={{ fontWeight: 600 }}>{row.number}</td><td>{row.supplierName}</td><td>{row.supplierTaxId || "-"}</td><td style={{ textAlign: "right" }}>{money(row.taxBase)}</td><td style={{ textAlign: "right" }}>{money(row.taxAmount)}</td></tr>))}
+                {!inputVat.data.length && <tr><td colSpan={6} style={{ textAlign: "center", padding: 28, color: "#94a3b8" }}>ไม่มีบิลซื้อในช่วงนี้</td></tr>}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+
+      {tab === "netvat" && netVat && (
+        <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+          <Card icon={TrendingUp} label="ภาษีขาย (output)" value={`${money(netVat.outputVat)} ฿`} tone="#2563eb" />
+          <Card icon={TrendingUp} label="ภาษีซื้อ (input)" value={`${money(netVat.inputVat)} ฿`} tone="#16a34a" />
+          <Card icon={Wallet} label={netVat.netVatPayable >= 0 ? "ภาษีที่ต้องชำระ" : "ภาษีที่ขอคืน/ยกไป"} value={`${money(Math.abs(netVat.netVatPayable))} ฿`} tone={netVat.netVatPayable >= 0 ? "#dc2626" : "#16a34a"} />
+        </div>
+      )}
+
+      {tab === "analytics" && analytics && (
+        <>
+          <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 16 }}>
+            <Card icon={FileText} label="ใบเสนอราคา" value={`${analytics.quotations.count} ใบ`} tone="#7c3aed" sub={`${money(analytics.quotations.value)} ฿`} />
+            <Card icon={TrendingUp} label="ใบแจ้งหนี้ (ออกแล้ว)" value={`${analytics.invoices.count} ใบ`} tone="#2563eb" sub={`${money(analytics.invoices.value)} ฿`} />
+            <Card icon={Wallet} label="อัตราปิดการขาย" value={`${analytics.conversion.rate}%`} tone="#16a34a" sub={`แปลง ${analytics.conversion.convertedQuotations} ใบเสนอราคา`} />
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(280px,1fr))", gap: 16 }}>
+            <MiniTable title="ลูกค้าสูงสุด" rows={analytics.topCustomers} />
+            <MiniTable title="สินค้าขายดี" rows={analytics.topProducts} />
+            <MiniTable title="ยอดขายตามพนักงาน" rows={analytics.bySalesperson} />
+          </div>
+        </>
+      )}
+
+      {tab === "lowstock" && lowStock && (
+        <div style={{ overflowX: "auto" }}>
+          <table className="data-table" style={{ width: "100%", minWidth: 560 }}>
+            <thead><tr><th>SKU</th><th>ชื่อสินค้า</th><th style={{ textAlign: "right" }}>คงเหลือ</th><th style={{ textAlign: "right" }}>จุดสั่งซื้อ</th></tr></thead>
+            <tbody>
+              {lowStock.data.map((p) => (<tr key={p.id}><td>{p.sku}</td><td>{p.name}</td><td style={{ textAlign: "right", color: "#dc2626", fontWeight: 600 }}>{p.stockOnHand}</td><td style={{ textAlign: "right" }}>{p.reorderPoint}</td></tr>))}
+              {!lowStock.data.length && <tr><td colSpan={4} style={{ textAlign: "center", padding: 28, color: "#94a3b8" }}>ไม่มีสินค้าต่ำกว่าจุดสั่งซื้อ</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {tab === "statement" && (
+        <>
+          <label style={{ display: "block", marginBottom: 12 }}>เลือกลูกค้า
+            <select value={statementCustomer} onChange={(e) => loadStatement(e.target.value)} style={{ display: "block", minWidth: 260, marginTop: 4 }}>
+              <option value="">— เลือกลูกค้า —</option>
+              {customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select>
+          </label>
+          {statement && (
+            <>
+              <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 14 }}>
+                <Card icon={Wallet} label="คงค้างทั้งหมด" value={`${money(statement.summary.totalOutstanding)} ฿`} tone="#2563eb" sub={`${statement.summary.openCount} ใบเปิดอยู่`} />
+                <Card icon={AlertTriangle} label="เกินกำหนด" value={`${money(statement.summary.overdue)} ฿`} tone="#dc2626" />
+              </div>
+              <div style={{ overflowX: "auto" }}>
+                <table className="data-table" style={{ width: "100%", minWidth: 640 }}>
+                  <thead><tr><th>เลขที่</th><th>วันที่</th><th>ครบกำหนด</th><th style={{ textAlign: "right" }}>ยอดรวม</th><th style={{ textAlign: "right" }}>คงค้าง</th><th>สถานะ</th></tr></thead>
+                  <tbody>
+                    {statement.invoices.map((inv) => (<tr key={inv.id}><td style={{ fontWeight: 600 }}>{inv.number}</td><td>{thaiDate(inv.invoiceDate)}</td><td>{thaiDate(inv.dueDate)}</td><td style={{ textAlign: "right" }}>{money(inv.grandTotal)}</td><td style={{ textAlign: "right", color: inv.outstanding > 0 ? "#d97706" : "#16a34a" }}>{money(inv.outstanding)}</td><td>{inv.overdue ? "เกินกำหนด" : inv.status}</td></tr>))}
+                    {!statement.invoices.length && <tr><td colSpan={6} style={{ textAlign: "center", padding: 28, color: "#94a3b8" }}>ไม่มีเอกสาร</td></tr>}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </>
+      )}
     </div>
   );
 }
+
+const MiniTable = ({ title, rows }) => (
+  <div style={{ background: "var(--surface,#fff)", border: "1px solid rgba(148,163,184,0.25)", borderRadius: 12, padding: 12 }}>
+    <strong>{title}</strong>
+    <table style={{ width: "100%", marginTop: 8, borderCollapse: "collapse" }}>
+      <tbody>
+        {rows.slice(0, 8).map((row, i) => (<tr key={i} style={{ borderTop: "1px solid #f1f5f9" }}><td style={{ padding: "4px 0" }}>{row.name}</td><td style={{ textAlign: "right", fontWeight: 600 }}>{money(row.value)}</td></tr>))}
+        {!rows.length && <tr><td style={{ padding: 8, color: "#94a3b8" }}>ไม่มีข้อมูล</td></tr>}
+      </tbody>
+    </table>
+  </div>
+);
