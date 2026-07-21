@@ -1,0 +1,13 @@
+[Unit]
+Description=Remove legacy Finfast firewall restrictions
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/finfast-firewall
+ExecStart=/srv/finfast/scripts/configure_firewall.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

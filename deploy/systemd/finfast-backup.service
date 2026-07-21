@@ -1,0 +1,13 @@
+[Unit]
+Description=Back up the Finfast PostgreSQL database
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/finfast-backup
+WorkingDirectory=/srv/finfast
+ExecStart=/srv/finfast/scripts/backup_postgres.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

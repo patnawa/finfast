@@ -1,0 +1,11 @@
+[Unit]
+Description=Verify the latest Finfast backup by restoring it
+Requires=docker.service
+After=docker.service finfast-backup.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/finfast-backup
+WorkingDirectory=/srv/finfast
+ExecStart=/srv/finfast/scripts/verify_backup_restore.sh
+Nice=10

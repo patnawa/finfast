@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly restore verification for Finfast backups
+
+[Timer]
+OnCalendar=Sun *-*-* 03:15:00 UTC
+Persistent=true
+RandomizedDelaySec=30m
+Unit=finfast-restore-check.service
+
+[Install]
+WantedBy=timers.target

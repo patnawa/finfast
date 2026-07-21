@@ -1,0 +1,8 @@
+node_modules
+dist
+tmp
+.git
+.env
+*.log
+newPrice.pdf
+Quotation.pdf

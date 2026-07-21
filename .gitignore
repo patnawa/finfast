@@ -1,0 +1,12 @@
+node_modules/
+dist/
+playwright-report/
+test-results/
+tmp/
+*.log
+.env
+.env.bak*
+.DS_Store
+
+# Database dumps taken before migrations
+backups/
