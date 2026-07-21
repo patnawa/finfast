@@ -9,6 +9,7 @@ import { resolveApprovalOutcome } from './approval-policy.js'
 import { calculateQuoteTotalsExact } from './calculations.js'
 import { createSessionToken, decoyCredentials, hashPassword, hashSessionToken, parseCookies, sessionCookie, validatePassword, verifyPassword } from './auth.js'
 import { MENU_IDS, effectiveMenuPermissions, normalizeMenuPermissions } from './menu-permissions.js'
+import { buildPromptPayPayload } from './promptpay.js'
 
 const uuid = z.string().uuid()
 const quotationStatuses = ['draft', 'pending_approval', 'approved', 'sent', 'rejected', 'expired', 'cancelled']
@@ -85,6 +86,7 @@ const companyInput = z.object({
   defaultTaxRate: decimalInput({ name: 'defaultTaxRate', scale: 4, min: 0, max: 100 }),
   quotePrefix: z.string().trim().min(1).max(10).regex(/^[A-Za-z0-9-]+$/).transform(value => value.toUpperCase()),
   quotationFooter: z.string().trim().max(1000).nullable().default(null),
+  promptpayId: z.string().trim().regex(/^[0-9-]*$/, 'PromptPay ID ต้องเป็นตัวเลข').max(20).nullable().or(z.literal('')).default(''),
   version: z.coerce.number().int().positive(),
 })
 const issuerCompanyFields = {
@@ -104,6 +106,7 @@ const issuerCompanyFields = {
   receiptPrefix: z.string().trim().min(1).max(10).regex(/^[A-Za-z0-9-]+$/).transform(value => value.toUpperCase()).default('RE'),
   creditNotePrefix: z.string().trim().min(1).max(10).regex(/^[A-Za-z0-9-]+$/).transform(value => value.toUpperCase()).default('CN'),
   debitNotePrefix: z.string().trim().min(1).max(10).regex(/^[A-Za-z0-9-]+$/).transform(value => value.toUpperCase()).default('DN'),
+  deliveryNotePrefix: z.string().trim().min(1).max(10).regex(/^[A-Za-z0-9-]+$/).transform(value => value.toUpperCase()).default('DL'),
   isDefault: z.boolean().default(false),
   active: z.boolean().default(true),
 }
@@ -124,8 +127,13 @@ const productInput = z.object({
   thickness: z.string().trim().max(80).optional().nullable(),
   unit: z.string().trim().min(1).max(50),
   price: nullableProductPrice,
+  cost: nullableProductPrice,
+  trackStock: z.boolean().default(false),
+  reorderPoint: decimalInput({ name: 'reorderPoint', scale: 4, min: 0, max: '1000000000000' }).default('0'),
+  initialStock: decimalInput({ name: 'initialStock', scale: 4, min: 0, max: '1000000000000' }).default('0'),
   imagePath: z.string().trim().max(500).optional().nullable(),
 })
+const productUpdateInput = productInput.omit({ initialStock: true }).partial().extend({ version: z.coerce.number().int().positive() })
 const shippingRateFields = {
   code: z.string().trim().min(1).max(40).regex(/^[A-Za-z0-9._-]+$/, 'รหัสใช้ได้เฉพาะ a-z 0-9 . _ -').transform(value => value.toUpperCase()),
   name: z.string().trim().min(2).max(255),
@@ -189,7 +197,7 @@ const validateQuoteProducts = async (client, companyId, lines, context) => {
   const productIds = [...new Set(lines.map(line => line.productId).filter(Boolean))]
   if (!productIds.length) return lines
   const products = await client.query(
-    'SELECT id,sku,name,unit,price,version FROM products WHERE company_id=$1 AND active=true AND id=ANY($2::uuid[])',
+    'SELECT id,sku,name,unit,price,cost,version FROM products WHERE company_id=$1 AND active=true AND id=ANY($2::uuid[])',
     [companyId, productIds],
   )
   if (products.rowCount !== productIds.length) {
@@ -214,6 +222,11 @@ const validateQuoteProducts = async (client, companyId, lines, context) => {
         ? 'สินค้านี้ยังไม่มีราคาใน Catalog ต้องให้ผู้ที่ Admin มอบสิทธิ์จัดการคลังสินค้าเป็นผู้กำหนดราคา'
         : 'ราคาที่เสนอไม่ตรงกับ Catalog ต้องให้ผู้ที่ Admin มอบสิทธิ์จัดการคลังสินค้าเป็นผู้กำหนดราคา'
       throw Object.assign(new Error(message), { status: 403, code: 'price_override_required' })
+    }
+    // Quoting below cost erodes margin, so it needs the same price-override right.
+    const catalogCost = product.cost === null || product.cost === undefined ? null : new Decimal(String(product.cost))
+    if (catalogCost !== null && requestedPrice.lt(catalogCost) && !canOverridePrice) {
+      throw Object.assign(new Error('ราคาที่เสนอต่ำกว่าต้นทุนสินค้า ต้องให้ผู้ที่ได้รับสิทธิ์เป็นผู้อนุมัติราคา'), { status: 403, code: 'below_cost_price' })
     }
 
     return {
@@ -329,14 +342,14 @@ const companyDto = row => ({
   id: row.id, code: row.company_code, legalName: row.legal_name, taxId: row.tax_id,
   address: row.address, phone: row.phone, email: row.email, website: row.website,
   currencyCode: row.currency_code, defaultTaxRate: Number(row.default_tax_rate), quotePrefix: row.quote_prefix,
-  quotationFooter: row.quotation_footer, version: row.version, createdAt: row.created_at, updatedAt: row.updated_at,
+  quotationFooter: row.quotation_footer, promptpayId: row.promptpay_id || null, version: row.version, createdAt: row.created_at, updatedAt: row.updated_at,
 })
 const issuerCompanyDto = row => ({
   id: row.id, companyCode: row.company_code, legalName: row.legal_name, branchName: row.branch_name,
   taxId: row.tax_id, address: row.address, phone: row.phone, email: row.email, website: row.website,
   logoData: row.resolved_logo_data ?? row.logo_data ?? null, quotationFooter: row.quotation_footer, currencyCode: row.currency_code,
   defaultTaxRate: Number(row.default_tax_rate), isDefault: row.is_default, active: row.active,
-  invoicePrefix: row.invoice_prefix, receiptPrefix: row.receipt_prefix, creditNotePrefix: row.credit_note_prefix, debitNotePrefix: row.debit_note_prefix,
+  invoicePrefix: row.invoice_prefix, receiptPrefix: row.receipt_prefix, creditNotePrefix: row.credit_note_prefix, debitNotePrefix: row.debit_note_prefix, deliveryNotePrefix: row.delivery_note_prefix,
   version: row.version, createdAt: row.created_at, updatedAt: row.updated_at,
 })
 const issuerSnapshot = row => ({
@@ -373,13 +386,23 @@ const hydrateIssuerSnapshot = async (db, companyId, snapshot) => {
     WHERE id=$1 AND company_id=$2 AND kind='issuer_logo'`, [snapshot.logoAssetId, companyId])
   return { ...snapshot, logoData: asset.rows[0]?.data || null }
 }
-const productDto = row => ({
-  id: row.id, sku: row.sku, sapItemCode: row.sap_item_code, name: row.name,
-  family: row.family, category: row.category, size: row.size, pn: row.pn, thickness: row.thickness,
-  unit: row.unit, price: row.price === null || row.price === undefined ? null : Number(row.price), sourceDocument: row.source_document,
-  sourcePage: row.source_page, image: row.image_path || '/assets/products/pe100.png',
-  active: row.active, version: row.version, createdAt: row.created_at, updatedAt: row.updated_at,
-})
+const productDto = row => {
+  const price = row.price === null || row.price === undefined ? null : Number(row.price)
+  const cost = row.cost === null || row.cost === undefined ? null : Number(row.cost)
+  const stockOnHand = Number(row.stock_on_hand || 0)
+  const reorderPoint = Number(row.reorder_point || 0)
+  const margin = price !== null && cost !== null ? Number((price - cost).toFixed(4)) : null
+  const marginPercent = price !== null && cost !== null && price > 0 ? Number((((price - cost) / price) * 100).toFixed(2)) : null
+  return {
+    id: row.id, sku: row.sku, sapItemCode: row.sap_item_code, name: row.name,
+    family: row.family, category: row.category, size: row.size, pn: row.pn, thickness: row.thickness,
+    unit: row.unit, price, cost, margin, marginPercent, sourceDocument: row.source_document,
+    trackStock: Boolean(row.track_stock), stockOnHand, reorderPoint,
+    lowStock: Boolean(row.track_stock) && stockOnHand <= reorderPoint,
+    sourcePage: row.source_page, image: row.image_path || '/assets/products/pe100.png',
+    active: row.active, version: row.version, createdAt: row.created_at, updatedAt: row.updated_at,
+  }
+}
 const shippingRateDto = row => ({
   id: row.id, code: row.code, name: row.name, description: row.description,
   amount: Number(row.amount), active: row.active, version: Number(row.version),
@@ -468,6 +491,25 @@ const noteInput = z.object({
   lines: z.array(quoteLineInput).min(1).max(500),
 })
 
+const deliveryLineInput = z.object({
+  productId: z.string().uuid().optional().nullable(),
+  sku: z.string().max(80).optional().nullable(),
+  description: z.string().min(1).max(1000),
+  quantity: decimalInput({ name: 'quantity', scale: 4, min: '0.0001', max: '1000000' }),
+  unit: z.string().min(1).max(50),
+})
+const deliveryNoteInput = z.object({
+  issuerCompanyId: z.string().uuid().optional(),
+  invoiceId: z.string().uuid().optional().nullable(),
+  customer: customerInput,
+  deliveryDate: z.iso.date().transform(value => new Date(`${value}T00:00:00.000Z`)),
+  recipientName: z.string().trim().max(255).optional().nullable(),
+  vehicleNote: z.string().trim().max(255).optional().nullable(),
+  note: z.string().max(2000).optional().nullable(),
+  idempotencyKey: z.string().uuid().optional(),
+  lines: z.array(deliveryLineInput).min(1).max(500),
+})
+
 const INVOICE_LIST_FIELDS = [
   'id', 'company_id', 'invoice_number', 'issuer_company_id', 'issuer_snapshot',
   'customer_id', 'customer_snapshot', 'source_quotation_id', 'invoice_date', 'due_date', 'status',
@@ -532,7 +574,107 @@ const receiptDto = row => ({
   note: row.note, voidedAt: row.voided_at, voidReason: row.void_reason,
   createdBy: row.created_by, version: Number(row.version), createdAt: row.created_at, updatedAt: row.updated_at,
 })
+const deliveryNoteDto = row => ({
+  id: row.id, number: row.delivery_number, status: row.status,
+  invoiceId: row.invoice_id || null, invoiceNumber: row.invoice_snapshot?.invoiceNumber || null,
+  customer: row.customer_snapshot?.name || row.customer_name, customerId: row.customer_id,
+  deliveryDate: row.delivery_date, recipientName: row.recipient_name, vehicleNote: row.vehicle_note, note: row.note,
+  issuerCompanyId: row.issuer_company_id, issuerCompanyName: row.issuer_snapshot?.legalName || row.issuer_company_name,
+  salesPersonName: row.sales_person_name, salesPersonTitle: row.sales_person_title,
+  deliveredAt: row.delivered_at, voidedAt: row.voided_at, voidReason: row.void_reason,
+  createdBy: row.created_by, version: Number(row.version), createdAt: row.created_at, updatedAt: row.updated_at,
+})
+// ── Accounts payable schemas / DTOs ─────────────────────────────────────────
+const supplierInput = z.object({
+  name: z.string().trim().min(2).max(255),
+  taxId: z.string().trim().max(20).optional().nullable(),
+  branchName: z.string().trim().max(255).optional().nullable(),
+  address: z.string().trim().max(2000).optional().nullable(),
+  phone: z.string().trim().max(50).optional().nullable(),
+  email: z.string().trim().email().max(255).optional().nullable().or(z.literal('')),
+  contact: z.string().trim().max(255).optional().nullable(),
+})
+const supplierUpdateInput = supplierInput.extend({ version: z.coerce.number().int().positive(), active: z.boolean().optional() })
+const supplierBillInput = z.object({
+  supplierId: z.string().uuid(),
+  billNumber: z.string().trim().min(1).max(80),
+  billDate: z.iso.date().transform(value => new Date(`${value}T00:00:00.000Z`)),
+  dueDays: z.coerce.number().int().min(0).max(365).default(0),
+  description: z.string().trim().max(1000).optional().nullable(),
+  subtotal: decimalInput({ name: 'subtotal', scale: 2, min: 0, max: '1000000000000' }),
+  taxRate: decimalInput({ name: 'taxRate', scale: 4, min: 0, max: 100 }).default('7'),
+})
+const whtCertInput = z.object({
+  supplierId: z.string().uuid(),
+  billId: z.string().uuid().optional().nullable(),
+  certDate: z.iso.date().transform(value => new Date(`${value}T00:00:00.000Z`)),
+  taxForm: z.enum(['pnd3', 'pnd53']),
+  incomeType: z.string().trim().min(1).max(255),
+  baseAmount: decimalInput({ name: 'baseAmount', scale: 2, min: 0, max: '1000000000000' }),
+  whtRate: decimalInput({ name: 'whtRate', scale: 4, min: 0, max: 100 }),
+  note: z.string().trim().max(2000).optional().nullable(),
+})
+const supplierDto = row => ({
+  id: row.id, code: row.supplier_code, name: row.name, taxId: row.tax_id, branchName: row.branch_name,
+  address: row.address, phone: row.phone, email: row.email, contact: row.contact_name, active: row.active,
+  version: row.version, createdAt: row.created_at, updatedAt: row.updated_at,
+})
+const supplierSnapshot = row => ({ id: row.id, code: row.supplier_code, name: row.name, taxId: row.tax_id, branchName: row.branch_name, address: row.address })
+const supplierBillDto = row => ({
+  id: row.id, supplierId: row.supplier_id, supplier: row.supplier_snapshot?.name || row.supplier_name,
+  billNumber: row.bill_number, billDate: row.bill_date, dueDate: row.due_date, description: row.description,
+  subtotal: Number(row.subtotal), taxRate: Number(row.tax_rate), taxTotal: Number(row.tax_total), grandTotal: Number(row.grand_total), total: Number(row.grand_total),
+  paidAmount: Number(row.paid_amount || 0), outstanding: Number((Number(row.grand_total) - Number(row.paid_amount || 0)).toFixed(2)), status: row.status,
+  note: row.note, version: Number(row.version), createdAt: row.created_at, updatedAt: row.updated_at,
+})
+const whtCertDto = row => ({
+  id: row.id, number: row.cert_number, supplierId: row.supplier_id, supplier: row.supplier_snapshot?.name || row.supplier_name,
+  billId: row.bill_id || null, certDate: row.cert_date, taxForm: row.tax_form, incomeType: row.income_type,
+  baseAmount: Number(row.base_amount), whtRate: Number(row.wht_rate), whtAmount: Number(row.wht_amount), total: Number(row.wht_amount),
+  status: row.status, note: row.note, voidedAt: row.voided_at, voidReason: row.void_reason,
+  version: Number(row.version), createdAt: row.created_at, updatedAt: row.updated_at,
+})
+const recurringInput = z.object({
+  name: z.string().trim().min(1).max(255),
+  issuerCompanyId: z.string().uuid().optional(),
+  customerId: z.string().uuid(),
+  taxRate: decimalInput({ name: 'taxRate', scale: 4, min: 0, max: 100 }).default('7'),
+  taxInclusive: z.boolean().default(false),
+  dueDays: z.coerce.number().int().min(0).max(365).default(30),
+  interval: z.enum(['monthly', 'quarterly', 'yearly']).default('monthly'),
+  startDate: z.iso.date(),
+  lines: z.array(quoteLineInput).min(1).max(500),
+})
+const recurringUpdateInput = z.object({
+  active: z.boolean().optional(),
+  nextRunDate: z.iso.date().optional(),
+  version: z.coerce.number().int().positive(),
+})
+const recurringDto = row => ({
+  id: row.id, name: row.name, issuerCompanyId: row.issuer_company_id, customerId: row.customer_id,
+  taxRate: Number(row.tax_rate), taxInclusive: Boolean(row.tax_inclusive), dueDays: row.due_days, interval: row.interval,
+  nextRunDate: row.next_run_date, active: row.active, lastGeneratedAt: row.last_generated_at, generatedCount: row.generated_count,
+  lineCount: Array.isArray(row.lines) ? row.lines.length : 0, version: Number(row.version), createdAt: row.created_at, updatedAt: row.updated_at,
+})
+const advanceRecurrence = (iso, interval) => {
+  const date = new Date(`${iso instanceof Date ? iso.toISOString().slice(0, 10) : String(iso).slice(0, 10)}T00:00:00.000Z`)
+  date.setUTCMonth(date.getUTCMonth() + (interval === 'monthly' ? 1 : interval === 'quarterly' ? 3 : 12))
+  return date.toISOString().slice(0, 10)
+}
 const ROLE_TITLE_TH = { admin: 'ผู้ดูแลระบบ', manager: 'ผู้จัดการ', sales: 'ฝ่ายขาย', viewer: 'ดูข้อมูลเท่านั้น' }
+
+// Append a stock movement and roll the product balance forward atomically. Only
+// stock-tracked products move; others return null so callers can no-op safely.
+const applyStockMovement = async (client, { companyId, productId, quantity, type, reason = null, referenceType = null, referenceId = null, userId = null }) => {
+  const locked = await client.query('SELECT track_stock,stock_on_hand FROM products WHERE id=$1 AND company_id=$2 FOR UPDATE', [productId, companyId])
+  if (!locked.rowCount || !locked.rows[0].track_stock) return null
+  const delta = new Decimal(String(quantity))
+  if (delta.isZero()) return new Decimal(String(locked.rows[0].stock_on_hand))
+  const newBalance = new Decimal(String(locked.rows[0].stock_on_hand)).plus(delta)
+  await client.query('UPDATE products SET stock_on_hand=$2,updated_at=now() WHERE id=$1', [productId, newBalance.toFixed(4)])
+  await client.query('INSERT INTO stock_movements(company_id,product_id,movement_type,quantity,balance_after,reason,reference_type,reference_id,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)', [companyId, productId, type, delta.toFixed(4), newBalance.toFixed(4), reason, referenceType, referenceId, userId])
+  return newBalance
+}
 
 export function createApp({ db, config, sap }) {
   const app = express()
@@ -900,7 +1042,7 @@ export function createApp({ db, config, sap }) {
       const updated = await db.transaction(async client => {
         const before = await client.query('SELECT * FROM companies WHERE id=$1 FOR UPDATE', [req.context.company_id])
         if (!before.rowCount) throw Object.assign(new Error('ไม่พบข้อมูลบริษัท'), { status: 404 })
-        const result = await client.query(`UPDATE companies SET legal_name=$2,tax_id=$3,address=$4,phone=$5,email=$6,website=$7,currency_code=$8,default_tax_rate=$9,quote_prefix=$10,quotation_footer=$11,version=version+1 WHERE id=$1 AND version=$12 RETURNING *`, [req.context.company_id, input.legalName, input.taxId || null, input.address || null, input.phone || null, input.email || null, input.website || null, input.currencyCode, input.defaultTaxRate, input.quotePrefix, input.quotationFooter || null, input.version])
+        const result = await client.query(`UPDATE companies SET legal_name=$2,tax_id=$3,address=$4,phone=$5,email=$6,website=$7,currency_code=$8,default_tax_rate=$9,quote_prefix=$10,quotation_footer=$11,promptpay_id=$13,version=version+1 WHERE id=$1 AND version=$12 RETURNING *`, [req.context.company_id, input.legalName, input.taxId || null, input.address || null, input.phone || null, input.email || null, input.website || null, input.currencyCode, input.defaultTaxRate, input.quotePrefix, input.quotationFooter || null, input.version, input.promptpayId || null])
         if (!result.rowCount) throw Object.assign(new Error('ข้อมูลบริษัทถูกแก้ไขโดยผู้ใช้อื่น กรุณาโหลดใหม่'), { status: 409 })
         await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,before_data,after_data) VALUES($1,$2,'update','company',$1,$3,$4)`, [req.context.company_id, req.context.user_id, before.rows[0], result.rows[0]])
         return result.rows[0]
@@ -927,7 +1069,7 @@ export function createApp({ db, config, sap }) {
         if (makeDefault && !input.active) throw Object.assign(new Error('บริษัทเริ่มต้นต้องเปิดใช้งานอยู่'), { status: 400 })
         if (makeDefault) await client.query('UPDATE issuer_companies SET is_default=false WHERE tenant_company_id=$1', [req.context.company_id])
         const logoAssetId = await storeLogoAsset(client, req.context.company_id, input.logoData)
-        const result = await client.query(`INSERT INTO issuer_companies(tenant_company_id,company_code,legal_name,branch_name,tax_id,address,phone,email,website,logo_data,logo_asset_id,quotation_footer,currency_code,default_tax_rate,is_default,active,invoice_prefix,receipt_prefix,credit_note_prefix,debit_note_prefix,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$20) RETURNING *`, [req.context.company_id, input.companyCode, input.legalName, input.branchName || null, input.taxId || null, input.address || null, input.phone || null, input.email || null, input.website || null, logoAssetId, input.quotationFooter || null, input.currencyCode, input.defaultTaxRate, makeDefault, input.active, input.invoicePrefix, input.receiptPrefix, input.creditNotePrefix, input.debitNotePrefix, req.context.user_id])
+        const result = await client.query(`INSERT INTO issuer_companies(tenant_company_id,company_code,legal_name,branch_name,tax_id,address,phone,email,website,logo_data,logo_asset_id,quotation_footer,currency_code,default_tax_rate,is_default,active,invoice_prefix,receipt_prefix,credit_note_prefix,debit_note_prefix,delivery_note_prefix,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$21) RETURNING *`, [req.context.company_id, input.companyCode, input.legalName, input.branchName || null, input.taxId || null, input.address || null, input.phone || null, input.email || null, input.website || null, logoAssetId, input.quotationFooter || null, input.currencyCode, input.defaultTaxRate, makeDefault, input.active, input.invoicePrefix, input.receiptPrefix, input.creditNotePrefix, input.debitNotePrefix, input.deliveryNotePrefix, req.context.user_id])
         const createdRow = { ...result.rows[0], resolved_logo_data: input.logoData || null }
         await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'create','issuer_company',$3,$4)`, [req.context.company_id, req.context.user_id, result.rows[0].id, issuerAuditDto(createdRow)])
         return createdRow
@@ -948,7 +1090,7 @@ export function createApp({ db, config, sap }) {
         if (before.rows[0].is_default && (!input.isDefault || !input.active)) throw Object.assign(new Error('กรุณากำหนดบริษัทอื่นเป็นค่าเริ่มต้นก่อนปิดบริษัทนี้'), { status: 409 })
         if (input.isDefault) await client.query('UPDATE issuer_companies SET is_default=false WHERE tenant_company_id=$1 AND id<>$2', [req.context.company_id, id])
         const logoAssetId = await storeLogoAsset(client, req.context.company_id, input.logoData)
-        const result = await client.query(`UPDATE issuer_companies SET company_code=$3,legal_name=$4,branch_name=$5,tax_id=$6,address=$7,phone=$8,email=$9,website=$10,logo_data=NULL,logo_asset_id=$11,quotation_footer=$12,currency_code=$13,default_tax_rate=$14,is_default=$15,active=$16,invoice_prefix=$17,receipt_prefix=$18,credit_note_prefix=$19,debit_note_prefix=$20,updated_by=$21,version=version+1 WHERE id=$1 AND tenant_company_id=$2 AND version=$22 RETURNING *`, [id, req.context.company_id, input.companyCode, input.legalName, input.branchName || null, input.taxId || null, input.address || null, input.phone || null, input.email || null, input.website || null, logoAssetId, input.quotationFooter || null, input.currencyCode, input.defaultTaxRate, input.isDefault, input.active, input.invoicePrefix, input.receiptPrefix, input.creditNotePrefix, input.debitNotePrefix, req.context.user_id, input.version])
+        const result = await client.query(`UPDATE issuer_companies SET company_code=$3,legal_name=$4,branch_name=$5,tax_id=$6,address=$7,phone=$8,email=$9,website=$10,logo_data=NULL,logo_asset_id=$11,quotation_footer=$12,currency_code=$13,default_tax_rate=$14,is_default=$15,active=$16,invoice_prefix=$17,receipt_prefix=$18,credit_note_prefix=$19,debit_note_prefix=$20,delivery_note_prefix=$21,updated_by=$22,version=version+1 WHERE id=$1 AND tenant_company_id=$2 AND version=$23 RETURNING *`, [id, req.context.company_id, input.companyCode, input.legalName, input.branchName || null, input.taxId || null, input.address || null, input.phone || null, input.email || null, input.website || null, logoAssetId, input.quotationFooter || null, input.currencyCode, input.defaultTaxRate, input.isDefault, input.active, input.invoicePrefix, input.receiptPrefix, input.creditNotePrefix, input.debitNotePrefix, input.deliveryNotePrefix, req.context.user_id, input.version])
         if (!result.rowCount) throw Object.assign(new Error('ข้อมูลบริษัทถูกแก้ไขโดยผู้ใช้อื่น กรุณาโหลดใหม่'), { status: 409 })
         const updatedRow = { ...result.rows[0], resolved_logo_data: input.logoData || null }
         await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,before_data,after_data) VALUES($1,$2,'update','issuer_company',$3,$4,$5)`, [req.context.company_id, req.context.user_id, id, issuerAuditDto(before.rows[0]), issuerAuditDto(updatedRow)])
@@ -1234,11 +1376,74 @@ export function createApp({ db, config, sap }) {
     try {
       const input = productInput.parse(req.body)
       const created = await db.transaction(async client => {
-        const result = await client.query(`INSERT INTO products(company_id,sku,sap_item_code,name,family,category,size,pn,thickness,unit,price,source_document,image_path) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'manual',$12) RETURNING *`, [req.context.company_id, input.sku, input.sapItemCode || null, input.name, input.family, input.category, input.size || null, input.pn || null, input.thickness || null, input.unit, input.price, input.imagePath || '/assets/products/pe100.png'])
-        await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'create','product',$3,$4)`, [req.context.company_id, req.context.user_id, result.rows[0].id, result.rows[0]])
-        return result.rows[0]
+        const result = await client.query(`INSERT INTO products(company_id,sku,sap_item_code,name,family,category,size,pn,thickness,unit,price,cost,track_stock,reorder_point,source_document,image_path) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'manual',$15) RETURNING *`, [req.context.company_id, input.sku, input.sapItemCode || null, input.name, input.family, input.category, input.size || null, input.pn || null, input.thickness || null, input.unit, input.price, input.cost, input.trackStock, input.reorderPoint, input.imagePath || '/assets/products/pe100.png'])
+        if (input.trackStock && new Decimal(input.initialStock).gt(0)) {
+          await applyStockMovement(client, { companyId: req.context.company_id, productId: result.rows[0].id, quantity: input.initialStock, type: 'receive', reason: 'ยอดยกมาเริ่มต้น', userId: req.context.user_id })
+        }
+        const fresh = await client.query('SELECT * FROM products WHERE id=$1', [result.rows[0].id])
+        await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'create','product',$3,$4)`, [req.context.company_id, req.context.user_id, fresh.rows[0].id, fresh.rows[0]])
+        return fresh.rows[0]
       })
       res.status(201).json({ data: productDto(created) })
+    } catch (error) { next(error) }
+  })
+
+  app.patch('/api/products/:id', requireProductManagement, requireMenuAccess('catalog'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const input = productUpdateInput.parse(req.body)
+      const updated = await db.transaction(async client => {
+        const current = await client.query('SELECT * FROM products WHERE id=$1 AND company_id=$2 FOR UPDATE', [id, req.context.company_id])
+        if (!current.rowCount) throw Object.assign(new Error('ไม่พบสินค้า'), { status: 404 })
+        if (Number(current.rows[0].version) !== input.version) throw Object.assign(new Error('สินค้าถูกแก้ไขโดยผู้ใช้อื่น กรุณาโหลดใหม่'), { status: 409 })
+        const fields = { name: 'name', price: 'price', cost: 'cost', unit: 'unit', family: 'family', category: 'category', size: 'size', pn: 'pn', thickness: 'thickness', sapItemCode: 'sap_item_code', trackStock: 'track_stock', reorderPoint: 'reorder_point', imagePath: 'image_path' }
+        const sets = []; const values = [id, req.context.company_id, input.version]
+        for (const [key, column] of Object.entries(fields)) {
+          if (Object.hasOwn(input, key)) { values.push(input[key]); sets.push(`${column}=$${values.length}`) }
+        }
+        const result = await client.query(`UPDATE products SET ${sets.length ? sets.join(',') + ',' : ''}version=version+1,updated_at=now() WHERE id=$1 AND company_id=$2 AND version=$3 RETURNING *`, values)
+        if (!result.rowCount) throw Object.assign(new Error('สินค้าถูกแก้ไขโดยผู้ใช้อื่น กรุณาโหลดใหม่'), { status: 409 })
+        await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,before_data,after_data) VALUES($1,$2,'update','product',$3,$4,$5)`, [req.context.company_id, req.context.user_id, id, { price: current.rows[0].price, cost: current.rows[0].cost }, { price: result.rows[0].price, cost: result.rows[0].cost }])
+        return result.rows[0]
+      })
+      res.json({ data: productDto(updated) })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/products/:id/stock', requireProductManagement, requireMenuAccess('catalog'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const input = z.object({ type: z.enum(['receive', 'issue', 'adjust']), quantity: decimalInput({ name: 'quantity', scale: 4, min: '0.0001', max: '1000000000000' }), reason: z.string().trim().max(500).optional().nullable() }).parse(req.body)
+      const result = await db.transaction(async client => {
+        const product = await client.query('SELECT * FROM products WHERE id=$1 AND company_id=$2 FOR UPDATE', [id, req.context.company_id])
+        if (!product.rowCount) throw Object.assign(new Error('ไม่พบสินค้า'), { status: 404 })
+        if (!product.rows[0].track_stock) throw Object.assign(new Error('สินค้านี้ยังไม่ได้เปิดใช้งานการติดตามสต๊อก'), { status: 409 })
+        // 'issue' removes, 'receive' adds; 'adjust' sets the balance to the given quantity.
+        let signed
+        if (input.type === 'adjust') signed = new Decimal(input.quantity).minus(String(product.rows[0].stock_on_hand)).toFixed(4)
+        else signed = (input.type === 'issue' ? new Decimal(input.quantity).negated() : new Decimal(input.quantity)).toFixed(4)
+        const balance = await applyStockMovement(client, { companyId: req.context.company_id, productId: id, quantity: signed, type: input.type, reason: input.reason || null, referenceType: 'manual', userId: req.context.user_id })
+        const fresh = await client.query('SELECT * FROM products WHERE id=$1', [id])
+        await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'stock_movement','product',$3,$4)`, [req.context.company_id, req.context.user_id, id, { type: input.type, quantity: input.quantity, balanceAfter: balance?.toFixed(4) }])
+        return fresh.rows[0]
+      })
+      res.json({ data: productDto(result) })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/products/:id/stock-movements', requireMenuAccess('catalog'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const limit = parseLimit(req.query.limit, 100, 500)
+      const result = await db.query(`SELECT m.*,u.display_name created_by_name FROM stock_movements m LEFT JOIN users u ON u.id=m.created_by WHERE m.company_id=$1 AND m.product_id=$2 ORDER BY m.created_at DESC LIMIT $3`, [req.context.company_id, id, limit])
+      res.json({ data: result.rows.map(row => ({ id: row.id, type: row.movement_type, quantity: Number(row.quantity), balanceAfter: Number(row.balance_after), reason: row.reason, referenceType: row.reference_type, referenceId: row.reference_id, createdBy: row.created_by_name || 'ระบบ', createdAt: row.created_at })) })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/reports/low-stock', requireMenuAccess('reports', 'catalog'), async (req, res, next) => {
+    try {
+      const result = await db.query(`SELECT * FROM products WHERE company_id=$1 AND active=true AND track_stock=true AND stock_on_hand <= reorder_point ORDER BY stock_on_hand ASC`, [req.context.company_id])
+      res.json({ data: result.rows.map(productDto), count: result.rowCount })
     } catch (error) { next(error) }
   })
 
@@ -1654,7 +1859,13 @@ export function createApp({ db, config, sap }) {
       const lines = await db.query(`SELECT ii.*,p.name product_name,p.sap_item_code FROM invoice_items ii LEFT JOIN products p ON p.id=ii.product_id WHERE ii.invoice_id=$1 ORDER BY line_no`, [id])
       const issuer = await hydrateIssuerSnapshot(db, req.context.company_id, header.rows[0].issuer_snapshot)
       const receipts = await db.query(`SELECT * FROM receipts WHERE invoice_id=$1 AND company_id=$2 ORDER BY created_at`, [id, req.context.company_id])
-      res.json({ data: { ...header.rows[0], issuer_snapshot: issuer, customer: header.rows[0].customer_snapshot || customerDto(header.rows[0].customer), lines: lines.rows, receipts: receipts.rows.map(receiptDto), summary: invoiceDto(header.rows[0]) } })
+      const summary = invoiceDto(header.rows[0])
+      const company = await db.query('SELECT promptpay_id FROM companies WHERE id=$1', [req.context.company_id])
+      const promptpayId = company.rows[0]?.promptpay_id
+      const promptPay = promptpayId && summary.outstanding > 0
+        ? { payload: buildPromptPayPayload(promptpayId, summary.outstanding), amount: summary.outstanding, promptpayId }
+        : null
+      res.json({ data: { ...header.rows[0], issuer_snapshot: issuer, customer: header.rows[0].customer_snapshot || customerDto(header.rows[0].customer), lines: lines.rows, receipts: receipts.rows.map(receiptDto), summary, promptPay } })
     } catch (error) { next(error) }
   })
 
@@ -2157,6 +2368,460 @@ export function createApp({ db, config, sap }) {
         issuedThisMonthCount: Number(issuedMonth.rows[0].count),
         issuedThisMonthValue: Number(issuedMonth.rows[0].total),
       } })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/reports/customer-statement/:customerId', requireMenuAccess('reports'), async (req, res, next) => {
+    try {
+      const customerId = uuid.parse(req.params.customerId)
+      const customer = await db.query('SELECT * FROM customers WHERE id=$1 AND company_id=$2', [customerId, req.context.company_id])
+      if (!customer.rowCount) throw Object.assign(new Error('ไม่พบลูกค้า'), { status: 404 })
+      const invoices = await db.query(`SELECT ${invoiceListColumns('i')} FROM invoices i WHERE i.company_id=$1 AND i.customer_id=$2 AND i.invoice_number IS NOT NULL AND i.status<>'void' ORDER BY i.invoice_date,i.invoice_number`, [req.context.company_id, customerId])
+      const rows = invoices.rows.map(invoiceDto)
+      const open = rows.filter(row => row.outstanding > 0)
+      const totalOutstanding = Number(open.reduce((sum, row) => sum + row.outstanding, 0).toFixed(2))
+      const overdue = Number(open.filter(row => row.overdue).reduce((sum, row) => sum + row.outstanding, 0).toFixed(2))
+      res.json({ data: { customer: customerDto(customer.rows[0]), invoices: rows, summary: { invoiceCount: rows.length, openCount: open.length, totalOutstanding, overdue } } })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/reports/sales-analytics', requireMenuAccess('reports'), async (req, res, next) => {
+    try {
+      const { dateFrom, dateTo } = reportRange(req.query)
+      const qWhere = `company_id=$1 AND ($2::date IS NULL OR quote_date>=$2::date) AND ($3::date IS NULL OR quote_date<=$3::date)`
+      const iWhere = `i.company_id=$1 AND i.invoice_number IS NOT NULL AND i.status<>'void' AND ($2::date IS NULL OR i.invoice_date>=$2::date) AND ($3::date IS NULL OR i.invoice_date<=$3::date)`
+      const params = [req.context.company_id, dateFrom, dateTo]
+      const [quotes, invoices, converted, topCustomers, topProducts, bySales, monthly] = await Promise.all([
+        db.query(`SELECT count(*) cnt, coalesce(sum(grand_total),0) val FROM quotations WHERE ${qWhere}`, params),
+        db.query(`SELECT count(*) cnt, coalesce(sum(grand_total),0) val, coalesce(sum(paid_amount),0) paid FROM invoices i WHERE ${iWhere}`, params),
+        db.query(`SELECT count(DISTINCT source_quotation_id) cnt FROM invoices i WHERE ${iWhere} AND source_quotation_id IS NOT NULL`, params),
+        db.query(`SELECT coalesce(i.customer_snapshot->>'name', c.name) name, count(*) cnt, sum(i.grand_total) val FROM invoices i JOIN customers c ON c.id=i.customer_id WHERE ${iWhere} GROUP BY 1 ORDER BY val DESC LIMIT 10`, params),
+        db.query(`SELECT ii.description name, sum(ii.quantity) qty, sum(ii.line_total) val FROM invoice_items ii JOIN invoices i ON i.id=ii.invoice_id WHERE ${iWhere} GROUP BY 1 ORDER BY val DESC LIMIT 10`, params),
+        db.query(`SELECT coalesce(i.sales_person_name,'ไม่ระบุ') name, count(*) cnt, sum(i.grand_total) val FROM invoices i WHERE ${iWhere} GROUP BY 1 ORDER BY val DESC`, params),
+        db.query(`SELECT to_char(i.invoice_date,'YYYY-MM') AS ym, count(*) cnt, sum(i.grand_total) val FROM invoices i WHERE ${iWhere} GROUP BY 1 ORDER BY 1`, params),
+      ])
+      const quoteCount = Number(quotes.rows[0].cnt)
+      const convertedCount = Number(converted.rows[0].cnt)
+      res.json({ data: {
+        quotations: { count: quoteCount, value: Number(quotes.rows[0].val) },
+        invoices: { count: Number(invoices.rows[0].cnt), value: Number(invoices.rows[0].val), collected: Number(invoices.rows[0].paid) },
+        conversion: { convertedQuotations: convertedCount, rate: quoteCount ? Number(((convertedCount / quoteCount) * 100).toFixed(1)) : 0 },
+        topCustomers: topCustomers.rows.map(row => ({ name: row.name, count: Number(row.cnt), value: Number(row.val) })),
+        topProducts: topProducts.rows.map(row => ({ name: row.name, quantity: Number(row.qty), value: Number(row.val) })),
+        bySalesperson: bySales.rows.map(row => ({ name: row.name, count: Number(row.cnt), value: Number(row.val) })),
+        monthly: monthly.rows.map(row => ({ month: row.ym, count: Number(row.cnt), value: Number(row.val) })),
+      } })
+    } catch (error) { next(error) }
+  })
+
+  // ── Delivery notes (ใบส่งของ) ──────────────────────────────────────────────
+  const DELIVERY_STATUSES = ['issued', 'delivered', 'void']
+
+  app.get('/api/delivery-notes', requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const limit = parseLimit(req.query.limit, 50, 500); const offset = parseOffset(req.query.offset)
+      const search = String(req.query.search || '').trim()
+      const status = req.query.status ? z.enum(DELIVERY_STATUSES).parse(req.query.status) : ''
+      const where = `d.company_id=$1 AND ($2='' OR d.delivery_number ILIKE '%'||$2||'%' OR c.name ILIKE '%'||$2||'%') AND ($3='' OR d.status::text=$3)`
+      const params = [req.context.company_id, search, status]
+      const [result, total] = await Promise.all([
+        db.query(`SELECT d.*,c.name customer_name,d.issuer_snapshot->>'legalName' issuer_company_name FROM delivery_notes d JOIN customers c ON c.id=d.customer_id WHERE ${where} ORDER BY d.created_at DESC LIMIT $4 OFFSET $5`, [...params, limit, offset]),
+        db.query(`SELECT count(*) count FROM delivery_notes d JOIN customers c ON c.id=d.customer_id WHERE ${where}`, params),
+      ])
+      res.json({ data: result.rows.map(deliveryNoteDto), count: result.rowCount, total: Number(total.rows[0].count) })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/delivery-notes/:id', requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const header = await db.query(`SELECT d.*,row_to_json(c.*) customer FROM delivery_notes d JOIN customers c ON c.id=d.customer_id WHERE d.id=$1 AND d.company_id=$2`, [id, req.context.company_id])
+      if (!header.rowCount) throw Object.assign(new Error('ไม่พบใบส่งของ'), { status: 404 })
+      const lines = await db.query(`SELECT di.*,p.name product_name,p.track_stock FROM delivery_note_items di LEFT JOIN products p ON p.id=di.product_id WHERE di.delivery_note_id=$1 ORDER BY line_no`, [id])
+      const issuer = await hydrateIssuerSnapshot(db, req.context.company_id, header.rows[0].issuer_snapshot)
+      res.json({ data: { ...header.rows[0], issuer_snapshot: issuer, customer: header.rows[0].customer_snapshot || customerDto(header.rows[0].customer), lines: lines.rows, summary: deliveryNoteDto(header.rows[0]) } })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/delivery-notes/:id/history', requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const note = await db.query('SELECT id FROM delivery_notes WHERE id=$1 AND company_id=$2', [id, req.context.company_id])
+      if (!note.rowCount) throw Object.assign(new Error('ไม่พบใบส่งของ'), { status: 404 })
+      const history = await db.query(`SELECT h.id,h.from_status,h.to_status,h.note,h.changed_at,u.display_name changed_by FROM delivery_status_history h LEFT JOIN users u ON u.id=h.changed_by WHERE h.delivery_note_id=$1 ORDER BY h.changed_at DESC`, [id])
+      res.json({ data: { timeline: history.rows.map(row => ({ id: row.id, fromStatus: row.from_status, toStatus: row.to_status, note: row.note, changedAt: row.changed_at, changedBy: row.changed_by || 'ระบบ' })) } })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/delivery-notes/:id/events', requireRoles('admin', 'manager'), requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const input = z.object({ event: z.enum(['view_document', 'download_excel', 'print_or_save_pdf']) }).parse(req.body)
+      const note = await db.query('SELECT id,status,delivery_number FROM delivery_notes WHERE id=$1 AND company_id=$2', [id, req.context.company_id])
+      if (!note.rowCount) throw Object.assign(new Error('ไม่พบใบส่งของ'), { status: 404 })
+      await db.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,$3,'delivery_note',$4,$5)`, [req.context.company_id, req.context.user_id, input.event, id, { status: note.rows[0].status, deliveryNumber: note.rows[0].delivery_number }])
+      res.status(201).json({ data: { recorded: true } })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/delivery-notes', requireRoles('admin', 'manager'), requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const input = deliveryNoteInput.parse(req.body)
+      const idempotencyKey = input.idempotencyKey || (req.get('Idempotency-Key') ? uuid.parse(req.get('Idempotency-Key')) : null)
+      const requestFingerprint = quotationRequestFingerprint(input)
+      const created = await db.transaction(async client => {
+        if (idempotencyKey) {
+          await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`${req.context.company_id}:delivery:${idempotencyKey}`])
+          const replay = await client.query(`SELECT d.*,c.name customer_name FROM delivery_notes d JOIN customers c ON c.id=d.customer_id WHERE d.company_id=$1 AND d.idempotency_key=$2 FOR UPDATE`, [req.context.company_id, idempotencyKey])
+          if (replay.rowCount) {
+            if (replay.rows[0].idempotency_request_hash !== requestFingerprint) throw Object.assign(new Error('Idempotency-Key นี้ถูกใช้กับใบส่งของอื่นแล้ว'), { status: 409, code: 'idempotency_conflict' })
+            return replay.rows[0]
+          }
+        }
+        const issuer = input.issuerCompanyId
+          ? await client.query('SELECT * FROM issuer_companies WHERE id=$1 AND tenant_company_id=$2 AND active=true', [input.issuerCompanyId, req.context.company_id])
+          : await client.query('SELECT * FROM issuer_companies WHERE tenant_company_id=$1 AND is_default=true AND active=true', [req.context.company_id])
+        if (!issuer.rowCount) throw Object.assign(new Error('ไม่พบบริษัทผู้ออกเอกสารที่เลือก'), { status: 400 })
+        let invoiceSnapshot = null; let invoiceId = null
+        if (input.invoiceId) {
+          const invoice = await client.query('SELECT id,invoice_number,invoice_date FROM invoices WHERE id=$1 AND company_id=$2', [input.invoiceId, req.context.company_id])
+          if (!invoice.rowCount) throw Object.assign(new Error('ไม่พบใบแจ้งหนี้อ้างอิง'), { status: 400, code: 'invalid_reference' })
+          invoiceId = invoice.rows[0].id
+          invoiceSnapshot = { invoiceNumber: invoice.rows[0].invoice_number, invoiceDate: invoice.rows[0].invoice_date }
+        }
+        const productIds = [...new Set(input.lines.map(line => line.productId).filter(Boolean))]
+        if (productIds.length) {
+          const found = await client.query('SELECT id FROM products WHERE company_id=$1 AND id=ANY($2::uuid[])', [req.context.company_id, productIds])
+          if (found.rowCount !== productIds.length) throw Object.assign(new Error('พบสินค้าที่ไม่อยู่ในบริษัทนี้'), { status: 400, code: 'invalid_reference' })
+        }
+        const customer = await resolveInvoiceCustomer(client, req.context.company_id, input, req.context.user_id)
+        const issued = await client.query('SELECT * FROM issue_delivery_note_number($1,$2,$3::date)', [req.context.company_id, issuer.rows[0].id, input.deliveryDate.toISOString().slice(0, 10)])
+        const number = issued.rows[0].document_number
+        const title = req.context.job_title || ROLE_TITLE_TH[req.context.user_role] || 'ผู้ส่งของ'
+        const note = await client.query(`INSERT INTO delivery_notes(company_id,delivery_number,issuer_company_id,issuer_snapshot,customer_id,customer_snapshot,invoice_id,invoice_snapshot,delivery_date,recipient_name,vehicle_note,note,idempotency_key,idempotency_request_hash,sales_person_name,sales_person_title,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$17) RETURNING *`, [req.context.company_id, number, issuer.rows[0].id, issuerSnapshot(issuer.rows[0]), customer.id, quotationCustomerSnapshot(customer, input.customer, req.body.customer), invoiceId, invoiceSnapshot, input.deliveryDate.toISOString().slice(0, 10), input.recipientName || null, input.vehicleNote || null, input.note || null, idempotencyKey, requestFingerprint, req.context.display_name, title, req.context.user_id])
+        let lineNo = 0
+        for (const line of input.lines) {
+          lineNo += 1
+          await client.query(`INSERT INTO delivery_note_items(delivery_note_id,line_no,product_id,sku,description,quantity,unit) VALUES($1,$2,$3,$4,$5,$6,$7)`, [note.rows[0].id, lineNo, line.productId || null, line.sku || null, line.description, line.quantity, line.unit])
+          if (line.productId) await applyStockMovement(client, { companyId: req.context.company_id, productId: line.productId, quantity: new Decimal(line.quantity).negated().toFixed(4), type: 'issue', reason: `ส่งของตามใบส่งของ ${number}`, referenceType: 'delivery_note', referenceId: note.rows[0].id, userId: req.context.user_id })
+        }
+        await client.query(`INSERT INTO delivery_status_history(delivery_note_id,to_status,note,changed_by) VALUES($1,'issued',$2,$3)`, [note.rows[0].id, `ออกใบส่งของเลขที่ ${number}`, req.context.user_id])
+        await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'create','delivery_note',$3,$4)`, [req.context.company_id, req.context.user_id, note.rows[0].id, { deliveryNumber: number, invoiceId, lineCount: input.lines.length }])
+        return { ...note.rows[0], customer_name: customer.name }
+      })
+      res.status(201).json({ data: deliveryNoteDto(created) })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/delivery-notes/:id/deliver', requireRoles('admin', 'manager'), requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const updated = await db.transaction(async client => {
+        const current = await client.query('SELECT * FROM delivery_notes WHERE id=$1 AND company_id=$2 FOR UPDATE', [id, req.context.company_id])
+        if (!current.rowCount) throw Object.assign(new Error('ไม่พบใบส่งของ'), { status: 404 })
+        if (current.rows[0].status !== 'issued') throw Object.assign(new Error('ยืนยันการส่งได้เฉพาะใบส่งของที่ยังไม่ยืนยัน'), { status: 409 })
+        const result = await client.query(`UPDATE delivery_notes SET status='delivered',delivered_at=now(),version=version+1,updated_by=$2 WHERE id=$1 RETURNING *`, [id, req.context.user_id])
+        await client.query(`INSERT INTO delivery_status_history(delivery_note_id,from_status,to_status,note,changed_by) VALUES($1,'issued','delivered','ยืนยันการส่งสำเร็จ',$2)`, [id, req.context.user_id])
+        await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'deliver','delivery_note',$3,$4)`, [req.context.company_id, req.context.user_id, id, { status: 'delivered' }])
+        return result.rows[0]
+      })
+      res.json({ data: deliveryNoteDto(updated) })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/delivery-notes/:id/void', requireRoles('admin', 'manager'), requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const { reason } = z.object({ reason: z.string().trim().min(1).max(500) }).parse(req.body)
+      const updated = await db.transaction(async client => {
+        const current = await client.query('SELECT * FROM delivery_notes WHERE id=$1 AND company_id=$2 FOR UPDATE', [id, req.context.company_id])
+        if (!current.rowCount) throw Object.assign(new Error('ไม่พบใบส่งของ'), { status: 404 })
+        const note = current.rows[0]
+        if (note.status === 'void') return note
+        // Return the stock that this delivery removed.
+        const lines = await client.query('SELECT product_id,quantity FROM delivery_note_items WHERE delivery_note_id=$1 AND product_id IS NOT NULL', [id])
+        for (const line of lines.rows) {
+          await applyStockMovement(client, { companyId: req.context.company_id, productId: line.product_id, quantity: new Decimal(String(line.quantity)).toFixed(4), type: 'receive', reason: `ยกเลิกใบส่งของ ${note.delivery_number}`, referenceType: 'delivery_note', referenceId: id, userId: req.context.user_id })
+        }
+        const result = await client.query(`UPDATE delivery_notes SET status='void',voided_at=now(),voided_by=$2,void_reason=$3,version=version+1,updated_by=$2 WHERE id=$1 RETURNING *`, [id, req.context.user_id, reason])
+        await client.query(`INSERT INTO delivery_status_history(delivery_note_id,from_status,to_status,note,changed_by) VALUES($1,$2,'void',$3,$4)`, [id, note.status, reason, req.context.user_id])
+        await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,before_data,after_data) VALUES($1,$2,'void','delivery_note',$3,$4,$5)`, [req.context.company_id, req.context.user_id, id, { status: note.status }, { status: 'void', reason }])
+        return result.rows[0]
+      })
+      res.json({ data: deliveryNoteDto(updated) })
+    } catch (error) { next(error) }
+  })
+
+  // ── Accounts payable: suppliers, bills (input VAT), WHT certificates ────────
+  app.get('/api/suppliers', requireMenuAccess('purchases'), async (req, res, next) => {
+    try {
+      const search = String(req.query.search || '').trim()
+      const status = String(req.query.status || 'active')
+      const result = await db.query(`SELECT * FROM suppliers WHERE company_id=$1 AND ($2='' OR name ILIKE '%'||$2||'%' OR supplier_code ILIKE '%'||$2||'%' OR tax_id ILIKE '%'||$2||'%') AND ($3='all' OR active=($3='active')) ORDER BY name LIMIT 500`, [req.context.company_id, search, status])
+      res.json({ data: result.rows.map(supplierDto), count: result.rowCount })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/suppliers', requireRoles('admin', 'manager'), requireMenuAccess('purchases'), async (req, res, next) => {
+    try {
+      const input = supplierInput.parse(req.body)
+      const created = await db.transaction(async client => {
+        const no = await nextSequence(client, req.context.company_id, 'supplier', 'ALL'); const code = `SUP-${String(no).padStart(4, '0')}`
+        const result = await client.query(`INSERT INTO suppliers(company_id,supplier_code,name,tax_id,branch_name,address,phone,email,contact_name,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10) RETURNING *`, [req.context.company_id, code, input.name, input.taxId || null, input.branchName || null, input.address || null, input.phone || null, input.email || null, input.contact || null, req.context.user_id])
+        await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'create','supplier',$3,$4)`, [req.context.company_id, req.context.user_id, result.rows[0].id, supplierDto(result.rows[0])])
+        return result.rows[0]
+      })
+      res.status(201).json({ data: supplierDto(created) })
+    } catch (error) { next(error) }
+  })
+
+  app.patch('/api/suppliers/:id', requireRoles('admin', 'manager'), requireMenuAccess('purchases'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id); const input = supplierUpdateInput.parse(req.body)
+      const updated = await db.transaction(async client => {
+        const current = await client.query('SELECT * FROM suppliers WHERE id=$1 AND company_id=$2 FOR UPDATE', [id, req.context.company_id])
+        if (!current.rowCount) throw Object.assign(new Error('ไม่พบผู้ขาย'), { status: 404 })
+        if (Number(current.rows[0].version) !== input.version) throw Object.assign(new Error('ข้อมูลถูกแก้ไขโดยผู้ใช้อื่น'), { status: 409 })
+        const result = await client.query(`UPDATE suppliers SET name=$3,tax_id=$4,branch_name=$5,address=$6,phone=$7,email=$8,contact_name=$9,active=$10,version=version+1,updated_by=$11 WHERE id=$1 AND company_id=$2 AND version=$12 RETURNING *`, [id, req.context.company_id, input.name, input.taxId || null, input.branchName || null, input.address || null, input.phone || null, input.email || null, input.contact || null, input.active ?? current.rows[0].active, req.context.user_id, input.version])
+        if (!result.rowCount) throw Object.assign(new Error('ข้อมูลถูกแก้ไขโดยผู้ใช้อื่น'), { status: 409 })
+        return result.rows[0]
+      })
+      res.json({ data: supplierDto(updated) })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/supplier-bills', requireMenuAccess('purchases'), async (req, res, next) => {
+    try {
+      const search = String(req.query.search || '').trim()
+      const { dateFrom, dateTo } = reportRange(req.query)
+      const result = await db.query(`SELECT b.*,s.name supplier_name FROM supplier_bills b JOIN suppliers s ON s.id=b.supplier_id WHERE b.company_id=$1 AND ($2='' OR b.bill_number ILIKE '%'||$2||'%' OR s.name ILIKE '%'||$2||'%') AND ($3::date IS NULL OR b.bill_date>=$3::date) AND ($4::date IS NULL OR b.bill_date<=$4::date) ORDER BY b.bill_date DESC,b.created_at DESC LIMIT 500`, [req.context.company_id, search, dateFrom, dateTo])
+      res.json({ data: result.rows.map(supplierBillDto), count: result.rowCount })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/supplier-bills', requireRoles('admin', 'manager'), requireMenuAccess('purchases'), async (req, res, next) => {
+    try {
+      const input = supplierBillInput.parse(req.body)
+      const created = await db.transaction(async client => {
+        const supplier = await client.query('SELECT * FROM suppliers WHERE id=$1 AND company_id=$2 AND active=true', [input.supplierId, req.context.company_id])
+        if (!supplier.rowCount) throw Object.assign(new Error('ไม่พบผู้ขายหรือถูกปิดใช้งาน'), { status: 400, code: 'invalid_reference' })
+        const subtotal = new Decimal(input.subtotal)
+        const taxTotal = subtotal.mul(input.taxRate).div(100).toDecimalPlaces(2)
+        const grand = subtotal.plus(taxTotal)
+        const dueDate = new Date(input.billDate); dueDate.setUTCDate(dueDate.getUTCDate() + input.dueDays)
+        const result = await client.query(`INSERT INTO supplier_bills(company_id,supplier_id,supplier_snapshot,bill_number,bill_date,due_date,description,subtotal,tax_rate,tax_total,grand_total,note,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13) RETURNING *`, [req.context.company_id, supplier.rows[0].id, supplierSnapshot(supplier.rows[0]), input.billNumber, input.billDate.toISOString().slice(0, 10), dueDate.toISOString().slice(0, 10), input.description || null, subtotal.toFixed(2), input.taxRate, taxTotal.toFixed(2), grand.toFixed(2), null, req.context.user_id])
+        await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'create','supplier_bill',$3,$4)`, [req.context.company_id, req.context.user_id, result.rows[0].id, { billNumber: input.billNumber, grandTotal: grand.toFixed(2), inputVat: taxTotal.toFixed(2) }])
+        return { ...result.rows[0], supplier_name: supplier.rows[0].name }
+      })
+      res.status(201).json({ data: supplierBillDto(created) })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/supplier-bills/:id/pay', requireRoles('admin', 'manager'), requireMenuAccess('purchases'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const input = z.object({ amount: decimalInput({ name: 'amount', scale: 2, min: '0.01', max: '1000000000000' }) }).parse(req.body)
+      const updated = await db.transaction(async client => {
+        const current = await client.query('SELECT * FROM supplier_bills WHERE id=$1 AND company_id=$2 FOR UPDATE', [id, req.context.company_id])
+        if (!current.rowCount) throw Object.assign(new Error('ไม่พบบิลผู้ขาย'), { status: 404 })
+        const bill = current.rows[0]
+        if (bill.status === 'void') throw Object.assign(new Error('บิลนี้ถูกยกเลิกแล้ว'), { status: 409 })
+        const outstanding = new Decimal(String(bill.grand_total)).minus(String(bill.paid_amount))
+        const amount = new Decimal(input.amount)
+        if (amount.gt(outstanding)) throw Object.assign(new Error(`ยอดจ่ายเกินยอดค้าง (คงค้าง ${outstanding.toFixed(2)} บาท)`), { status: 400, code: 'overpayment' })
+        const newPaid = new Decimal(String(bill.paid_amount)).plus(amount)
+        const status = newPaid.gte(String(bill.grand_total)) ? 'paid' : 'partially_paid'
+        const result = await client.query(`UPDATE supplier_bills SET paid_amount=$2,status=$3::ap_bill_status,version=version+1,updated_by=$4 WHERE id=$1 RETURNING *`, [id, newPaid.toFixed(2), status, req.context.user_id])
+        await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'pay','supplier_bill',$3,$4)`, [req.context.company_id, req.context.user_id, id, { amount: amount.toFixed(2), status }])
+        return result.rows[0]
+      })
+      res.json({ data: supplierBillDto(updated) })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/supplier-bills/:id/void', requireRoles('admin', 'manager'), requireMenuAccess('purchases'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const { reason } = z.object({ reason: z.string().trim().min(1).max(500) }).parse(req.body)
+      const updated = await db.transaction(async client => {
+        const current = await client.query('SELECT * FROM supplier_bills WHERE id=$1 AND company_id=$2 FOR UPDATE', [id, req.context.company_id])
+        if (!current.rowCount) throw Object.assign(new Error('ไม่พบบิลผู้ขาย'), { status: 404 })
+        if (current.rows[0].status === 'void') return current.rows[0]
+        const result = await client.query(`UPDATE supplier_bills SET status='void',note=$3,version=version+1,updated_by=$2 WHERE id=$1 RETURNING *`, [id, req.context.user_id, reason])
+        await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'void','supplier_bill',$3,$4)`, [req.context.company_id, req.context.user_id, id, { status: 'void', reason }])
+        return result.rows[0]
+      })
+      res.json({ data: supplierBillDto(updated) })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/wht-certificates', requireMenuAccess('purchases'), async (req, res, next) => {
+    try {
+      const search = String(req.query.search || '').trim()
+      const { dateFrom, dateTo } = reportRange(req.query)
+      const result = await db.query(`SELECT w.*,s.name supplier_name FROM wht_certificates w JOIN suppliers s ON s.id=w.supplier_id WHERE w.company_id=$1 AND ($2='' OR w.cert_number ILIKE '%'||$2||'%' OR s.name ILIKE '%'||$2||'%') AND ($3::date IS NULL OR w.cert_date>=$3::date) AND ($4::date IS NULL OR w.cert_date<=$4::date) ORDER BY w.cert_date DESC,w.created_at DESC LIMIT 500`, [req.context.company_id, search, dateFrom, dateTo])
+      res.json({ data: result.rows.map(whtCertDto), count: result.rowCount })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/wht-certificates/:id', requireMenuAccess('purchases'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const cert = await db.query(`SELECT w.*,s.name supplier_name FROM wht_certificates w JOIN suppliers s ON s.id=w.supplier_id WHERE w.id=$1 AND w.company_id=$2`, [id, req.context.company_id])
+      if (!cert.rowCount) throw Object.assign(new Error('ไม่พบหนังสือรับรองหัก ณ ที่จ่าย'), { status: 404 })
+      const company = await db.query('SELECT * FROM companies WHERE id=$1', [req.context.company_id])
+      res.json({ data: { ...whtCertDto(cert.rows[0]), payer: companyDto(company.rows[0]), supplierSnapshot: cert.rows[0].supplier_snapshot } })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/wht-certificates', requireRoles('admin', 'manager'), requireMenuAccess('purchases'), async (req, res, next) => {
+    try {
+      const input = whtCertInput.parse(req.body)
+      const created = await db.transaction(async client => {
+        const supplier = await client.query('SELECT * FROM suppliers WHERE id=$1 AND company_id=$2', [input.supplierId, req.context.company_id])
+        if (!supplier.rowCount) throw Object.assign(new Error('ไม่พบผู้ขาย'), { status: 400, code: 'invalid_reference' })
+        if (input.billId) {
+          const bill = await client.query('SELECT id FROM supplier_bills WHERE id=$1 AND company_id=$2', [input.billId, req.context.company_id])
+          if (!bill.rowCount) throw Object.assign(new Error('ไม่พบบิลผู้ขายอ้างอิง'), { status: 400, code: 'invalid_reference' })
+        }
+        const base = new Decimal(input.baseAmount)
+        const whtAmount = base.mul(input.whtRate).div(100).toDecimalPlaces(2)
+        const buddhistYear = input.certDate.getUTCFullYear() + 543
+        const no = await nextSequence(client, req.context.company_id, 'wht_cert', String(buddhistYear))
+        const number = `WHT-${String(buddhistYear).slice(-2)}-${String(no).padStart(4, '0')}`
+        const result = await client.query(`INSERT INTO wht_certificates(company_id,supplier_id,supplier_snapshot,bill_id,cert_number,cert_date,tax_form,income_type,base_amount,wht_rate,wht_amount,note,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13) RETURNING *`, [req.context.company_id, supplier.rows[0].id, supplierSnapshot(supplier.rows[0]), input.billId || null, number, input.certDate.toISOString().slice(0, 10), input.taxForm, input.incomeType, base.toFixed(2), input.whtRate, whtAmount.toFixed(2), input.note || null, req.context.user_id])
+        await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'create','wht_certificate',$3,$4)`, [req.context.company_id, req.context.user_id, result.rows[0].id, { certNumber: number, whtAmount: whtAmount.toFixed(2), taxForm: input.taxForm }])
+        return { ...result.rows[0], supplier_name: supplier.rows[0].name }
+      })
+      res.status(201).json({ data: whtCertDto(created) })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/wht-certificates/:id/void', requireRoles('admin', 'manager'), requireMenuAccess('purchases'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const { reason } = z.object({ reason: z.string().trim().min(1).max(500) }).parse(req.body)
+      const updated = await db.transaction(async client => {
+        const current = await client.query('SELECT * FROM wht_certificates WHERE id=$1 AND company_id=$2 FOR UPDATE', [id, req.context.company_id])
+        if (!current.rowCount) throw Object.assign(new Error('ไม่พบเอกสาร'), { status: 404 })
+        if (current.rows[0].status === 'void') return current.rows[0]
+        const result = await client.query(`UPDATE wht_certificates SET status='void',voided_at=now(),voided_by=$2,void_reason=$3,version=version+1,updated_by=$2 WHERE id=$1 RETURNING *`, [id, req.context.user_id, reason])
+        await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'void','wht_certificate',$3,$4)`, [req.context.company_id, req.context.user_id, id, { status: 'void', reason }])
+        return result.rows[0]
+      })
+      res.json({ data: whtCertDto(updated) })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/reports/input-vat', requireMenuAccess('reports', 'purchases'), async (req, res, next) => {
+    try {
+      const { dateFrom, dateTo } = reportRange(req.query)
+      const result = await db.query(`SELECT b.bill_date,b.bill_number,coalesce(b.supplier_snapshot->>'name',s.name) supplier_name,b.supplier_snapshot->>'taxId' supplier_tax_id,b.subtotal,b.tax_total,b.grand_total FROM supplier_bills b JOIN suppliers s ON s.id=b.supplier_id WHERE b.company_id=$1 AND b.status<>'void' AND ($2::date IS NULL OR b.bill_date>=$2::date) AND ($3::date IS NULL OR b.bill_date<=$3::date) ORDER BY b.bill_date,b.bill_number`, [req.context.company_id, dateFrom, dateTo])
+      const data = result.rows.map(row => ({ date: row.bill_date, number: row.bill_number, supplierName: row.supplier_name, supplierTaxId: row.supplier_tax_id, taxBase: Number(row.subtotal), taxAmount: Number(row.tax_total), total: Number(row.grand_total) }))
+      const summary = data.reduce((acc, row) => ({ taxBase: acc.taxBase + row.taxBase, taxAmount: acc.taxAmount + row.taxAmount, total: acc.total + row.total, count: acc.count + 1 }), { taxBase: 0, taxAmount: 0, total: 0, count: 0 })
+      res.json({ data, summary: { taxBase: Number(summary.taxBase.toFixed(2)), taxAmount: Number(summary.taxAmount.toFixed(2)), total: Number(summary.total.toFixed(2)), count: summary.count }, range: { dateFrom, dateTo } })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/reports/vat-summary', requireMenuAccess('reports'), async (req, res, next) => {
+    try {
+      const { dateFrom, dateTo } = reportRange(req.query)
+      const params = [req.context.company_id, dateFrom, dateTo]
+      const [invoiceVat, noteVat, inputVat] = await Promise.all([
+        db.query(`SELECT coalesce(sum(tax_total),0) v FROM invoices WHERE company_id=$1 AND invoice_number IS NOT NULL AND status<>'void' AND ($2::date IS NULL OR invoice_date>=$2::date) AND ($3::date IS NULL OR invoice_date<=$3::date)`, params),
+        db.query(`SELECT coalesce(sum(CASE WHEN note_type='credit' THEN -tax_total ELSE tax_total END),0) v FROM credit_debit_notes WHERE company_id=$1 AND status<>'void' AND ($2::date IS NULL OR note_date>=$2::date) AND ($3::date IS NULL OR note_date<=$3::date)`, params),
+        db.query(`SELECT coalesce(sum(tax_total),0) v FROM supplier_bills WHERE company_id=$1 AND status<>'void' AND ($2::date IS NULL OR bill_date>=$2::date) AND ($3::date IS NULL OR bill_date<=$3::date)`, params),
+      ])
+      const outputVat = Number((Number(invoiceVat.rows[0].v) + Number(noteVat.rows[0].v)).toFixed(2))
+      const input = Number(Number(inputVat.rows[0].v).toFixed(2))
+      res.json({ data: { outputVat, inputVat: input, netVatPayable: Number((outputVat - input).toFixed(2)) }, range: { dateFrom, dateTo } })
+    } catch (error) { next(error) }
+  })
+
+  // ── Recurring invoice templates ────────────────────────────────────────────
+  const generateInvoiceFromTemplate = async (client, template) => {
+    const issuer = await client.query('SELECT * FROM issuer_companies WHERE id=$1 AND tenant_company_id=$2 AND active=true', [template.issuer_company_id, template.company_id])
+    if (!issuer.rowCount) throw Object.assign(new Error('บริษัทผู้ออกเอกสารถูกปิดใช้งาน'), { status: 409 })
+    const customer = await client.query('SELECT * FROM customers WHERE id=$1 AND company_id=$2 AND active=true', [template.customer_id, template.company_id])
+    if (!customer.rowCount) throw Object.assign(new Error('ลูกค้าถูกปิดใช้งาน'), { status: 409 })
+    const totals = calculateQuoteTotalsForApi(template.lines, String(template.tax_rate), 0, { taxInclusive: template.tax_inclusive })
+    const dateIso = toIsoDate(template.next_run_date)
+    const dueDate = new Date(`${dateIso}T00:00:00.000Z`); dueDate.setUTCDate(dueDate.getUTCDate() + template.due_days)
+    const invoice = await client.query(`INSERT INTO invoices(company_id,issuer_company_id,issuer_snapshot,customer_id,customer_snapshot,source_quotation_id,invoice_date,due_date,subtotal,discount_total,shipping_rate_id,shipping_snapshot,shipping_amount,tax_rate,tax_total,grand_total,tax_inclusive,credit_terms,delivery_terms,notes,idempotency_key,idempotency_request_hash,sales_person_name,sales_person_title,created_by,updated_by) VALUES($1,$2,$3,$4,$5,NULL,$6,$7,$8,$9,NULL,NULL,$10,$11,$12,$13,$14,NULL,NULL,$15,NULL,NULL,$16,$17,$18,$18) RETURNING *`, [template.company_id, issuer.rows[0].id, issuerSnapshot(issuer.rows[0]), customer.rows[0].id, customerSnapshot(customer.rows[0]), dateIso, dueDate.toISOString().slice(0, 10), totals.subtotal, totals.discountTotal, totals.shippingAmount, String(template.tax_rate), totals.taxTotal, totals.grandTotal, template.tax_inclusive, `สร้างอัตโนมัติจากรายการตั้งเวลา: ${template.name}`, 'ระบบ (Recurring)', 'สร้างอัตโนมัติ', template.created_by])
+    await persistInvoiceLines(client, invoice.rows[0].id, totals.lines)
+    await client.query(`INSERT INTO invoice_status_history(invoice_id,to_status,note,changed_by) VALUES($1,'draft',$2,$3)`, [invoice.rows[0].id, `สร้างจากรายการตั้งเวลา ${template.name}`, template.created_by])
+    await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'create','invoice',$3,$4)`, [template.company_id, template.created_by, invoice.rows[0].id, { recurringTemplateId: template.id, grandTotal: totals.grandTotal }])
+    const nextRun = advanceRecurrence(template.next_run_date, template.interval)
+    await client.query('UPDATE recurring_invoice_templates SET next_run_date=$2,last_generated_at=now(),generated_count=generated_count+1,version=version+1 WHERE id=$1', [template.id, nextRun])
+    return invoice.rows[0]
+  }
+
+  app.get('/api/recurring-invoices', requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const result = await db.query(`SELECT r.*,c.name customer_name FROM recurring_invoice_templates r JOIN customers c ON c.id=r.customer_id WHERE r.company_id=$1 ORDER BY r.active DESC,r.next_run_date ASC`, [req.context.company_id])
+      res.json({ data: result.rows.map(row => ({ ...recurringDto(row), customer: row.customer_name })) })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/recurring-invoices', requireRoles('admin', 'manager'), requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const input = recurringInput.parse(req.body)
+      const created = await db.transaction(async client => {
+        const issuer = input.issuerCompanyId
+          ? await client.query('SELECT id FROM issuer_companies WHERE id=$1 AND tenant_company_id=$2 AND active=true', [input.issuerCompanyId, req.context.company_id])
+          : await client.query('SELECT id FROM issuer_companies WHERE tenant_company_id=$1 AND is_default=true AND active=true', [req.context.company_id])
+        if (!issuer.rowCount) throw Object.assign(new Error('ไม่พบบริษัทผู้ออกเอกสาร'), { status: 400 })
+        const customer = await client.query('SELECT id FROM customers WHERE id=$1 AND company_id=$2 AND active=true', [input.customerId, req.context.company_id])
+        if (!customer.rowCount) throw Object.assign(new Error('ไม่พบลูกค้า'), { status: 400, code: 'invalid_reference' })
+        const lines = await validateQuoteProducts(client, req.context.company_id, input.lines, req.context)
+        rejectUnsupportedTaxCodes(lines)
+        const storedLines = lines.map(line => ({ productId: line.productId || null, sku: line.sku || null, description: line.description, quantity: String(line.quantity), unit: line.unit, unitPrice: String(line.unitPrice), discountSteps: line.discountSteps || [] }))
+        const result = await client.query(`INSERT INTO recurring_invoice_templates(company_id,name,issuer_company_id,customer_id,lines,tax_rate,tax_inclusive,due_days,interval,next_run_date,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11) RETURNING *`, [req.context.company_id, input.name, issuer.rows[0].id, customer.rows[0].id, JSON.stringify(storedLines), input.taxRate, input.taxInclusive, input.dueDays, input.interval, input.startDate, req.context.user_id])
+        return result.rows[0]
+      })
+      res.status(201).json({ data: recurringDto(created) })
+    } catch (error) { next(error) }
+  })
+
+  app.patch('/api/recurring-invoices/:id', requireRoles('admin', 'manager'), requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id); const input = recurringUpdateInput.parse(req.body)
+      const updated = await db.transaction(async client => {
+        const current = await client.query('SELECT * FROM recurring_invoice_templates WHERE id=$1 AND company_id=$2 FOR UPDATE', [id, req.context.company_id])
+        if (!current.rowCount) throw Object.assign(new Error('ไม่พบรายการตั้งเวลา'), { status: 404 })
+        if (Number(current.rows[0].version) !== input.version) throw Object.assign(new Error('ข้อมูลถูกแก้ไขโดยผู้ใช้อื่น'), { status: 409 })
+        const result = await client.query(`UPDATE recurring_invoice_templates SET active=$3,next_run_date=$4,version=version+1,updated_by=$5 WHERE id=$1 AND company_id=$2 AND version=$6 RETURNING *`, [id, req.context.company_id, input.active ?? current.rows[0].active, input.nextRunDate || current.rows[0].next_run_date, req.context.user_id, input.version])
+        if (!result.rowCount) throw Object.assign(new Error('ข้อมูลถูกแก้ไขโดยผู้ใช้อื่น'), { status: 409 })
+        return result.rows[0]
+      })
+      res.json({ data: recurringDto(updated) })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/recurring-invoices/:id/generate', requireRoles('admin', 'manager'), requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id)
+      const invoice = await db.transaction(async client => {
+        const template = await client.query('SELECT * FROM recurring_invoice_templates WHERE id=$1 AND company_id=$2 FOR UPDATE', [id, req.context.company_id])
+        if (!template.rowCount) throw Object.assign(new Error('ไม่พบรายการตั้งเวลา'), { status: 404 })
+        return generateInvoiceFromTemplate(client, template.rows[0])
+      })
+      res.status(201).json({ data: invoiceDto(invoice) })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/recurring-invoices/run-due', requireRoles('admin', 'manager'), requireMenuAccess('invoices'), async (req, res, next) => {
+    try {
+      const generated = await db.transaction(async client => {
+        const due = await client.query(`SELECT * FROM recurring_invoice_templates WHERE company_id=$1 AND active=true AND next_run_date <= current_date ORDER BY next_run_date FOR UPDATE`, [req.context.company_id])
+        const results = []
+        for (const template of due.rows) {
+          const invoice = await generateInvoiceFromTemplate(client, template)
+          results.push({ templateId: template.id, invoiceId: invoice.id })
+        }
+        return results
+      })
+      res.json({ data: { generated: generated.length, invoices: generated } })
     } catch (error) { next(error) }
   })
 

@@ -2,7 +2,7 @@ import {
   Activity, ALargeSmall, BarChart3, Box, Building2, ClipboardList, FileSpreadsheet,
   FileText, History, Import, LayoutDashboard, Menu, PackageSearch, Plus,
   Search, Settings, ShieldCheck, Sparkles, Users, X,
-  KeyRound, LogOut, LogIn, Truck, ReceiptText, Receipt,
+  KeyRound, LogOut, LogIn, Truck, ReceiptText, Receipt, ShoppingCart,
 } from 'lucide-react'
 
 export const navItems = [
@@ -10,6 +10,7 @@ export const navItems = [
   { id: 'quotes', label: 'ใบเสนอราคา', icon: FileText },
   { id: 'invoices', label: 'ใบแจ้งหนี้', icon: ReceiptText },
   { id: 'receipts', label: 'ใบเสร็จรับเงิน', icon: Receipt },
+  { id: 'purchases', label: 'จัดซื้อ/เจ้าหนี้', icon: ShoppingCart },
   { id: 'reports', label: 'รายงานการเงิน', icon: BarChart3 },
   { id: 'customers', label: 'ข้อมูลลูกค้า', icon: Users },
   { id: 'catalog', label: 'คลังสินค้า', icon: PackageSearch },

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Plus, Search, Trash2, X, FileDown, Printer, ReceiptText,
   CheckCircle2, Ban, HandCoins, RefreshCw, FileMinus, FilePlus, AlertTriangle,
+  Truck, Repeat, PlayCircle,
 } from "lucide-react";
 import { api } from "../api";
 import { money, satang, thaiDate, dateInput, bahtText } from "../utils";
@@ -82,6 +83,10 @@ export default function BillingCenter({ mode, currentUser, notify, backendOnline
   const [invoices, setInvoices] = useState([]);
   const [receipts, setReceipts] = useState([]);
   const [notes, setNotes] = useState([]);
+  const [deliveries, setDeliveries] = useState([]);
+  const [recurring, setRecurring] = useState([]);
+  const [deliveryInvoice, setDeliveryInvoice] = useState(null);
+  const [recurringOpen, setRecurringOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
@@ -104,6 +109,8 @@ export default function BillingCenter({ mode, currentUser, notify, backendOnline
       if (statusFilter !== "all") params.status = statusFilter;
       if (activeView === "invoices") setInvoices((await api.invoices(params)).data);
       else if (activeView === "notes") setNotes((await api.notes(params)).data);
+      else if (activeView === "deliveries") setDeliveries((await api.deliveryNotes(params)).data);
+      else if (activeView === "recurring") setRecurring((await api.recurringInvoices()).data);
       else setReceipts((await api.receipts(params)).data);
     } catch (error) {
       notify(error.message);
@@ -153,8 +160,8 @@ export default function BillingCenter({ mode, currentUser, notify, backendOnline
   const openPreview = async (type, id) => {
     try {
       setBusy(true);
-      const fetcher = type === "invoice" ? api.invoice : type === "receipt" ? api.receipt : api.note;
-      const logger = type === "invoice" ? api.logInvoiceEvent : type === "receipt" ? api.logReceiptEvent : api.logNoteEvent;
+      const fetcher = { invoice: api.invoice, receipt: api.receipt, note: api.note, delivery: api.deliveryNote }[type];
+      const logger = { invoice: api.logInvoiceEvent, receipt: api.logReceiptEvent, note: api.logNoteEvent, delivery: api.logDeliveryEvent }[type];
       const { data } = await fetcher(id);
       setPreview({ type, data });
       logger(id, "view_document").catch(() => {});
@@ -195,9 +202,11 @@ export default function BillingCenter({ mode, currentUser, notify, backendOnline
   return (
     <div className="panel">
       {isInvoices && (
-        <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+        <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
           <button className={view === "invoices" ? "primary-button compact" : "icon-text"} onClick={() => setView("invoices")}><ReceiptText size={16} /> ใบแจ้งหนี้</button>
-          <button className={view === "notes" ? "primary-button compact" : "icon-text"} onClick={() => setView("notes")}><FileMinus size={16} /> ใบลดหนี้ / ใบเพิ่มหนี้</button>
+          <button className={view === "notes" ? "primary-button compact" : "icon-text"} onClick={() => setView("notes")}><FileMinus size={16} /> ใบลดหนี้ / เพิ่มหนี้</button>
+          <button className={view === "deliveries" ? "primary-button compact" : "icon-text"} onClick={() => setView("deliveries")}><Truck size={16} /> ใบส่งของ</button>
+          <button className={view === "recurring" ? "primary-button compact" : "icon-text"} onClick={() => setView("recurring")}><Repeat size={16} /> รายการตั้งเวลา</button>
         </div>
       )}
 
@@ -214,6 +223,15 @@ export default function BillingCenter({ mode, currentUser, notify, backendOnline
         </div>
         {activeView === "invoices" && canManage && (
           <button className="primary-button compact" onClick={() => { setFormSeed(null); setFormOpen(true); }}><Plus size={18} /> สร้างใบแจ้งหนี้</button>
+        )}
+        {activeView === "deliveries" && canManage && (
+          <button className="primary-button compact" onClick={() => setDeliveryInvoice({})}><Plus size={18} /> สร้างใบส่งของ</button>
+        )}
+        {activeView === "recurring" && canManage && (
+          <div style={{ display: "flex", gap: 8 }}>
+            <button className="icon-text" onClick={() => runAction(async () => { const r = await api.runDueRecurring(); notify(`สร้างใบแจ้งหนี้จากรายการที่ถึงกำหนด ${r.data.generated} ใบ`); })} disabled={busy}><PlayCircle size={16} /> รันที่ถึงกำหนด</button>
+            <button className="primary-button compact" onClick={() => setRecurringOpen(true)}><Plus size={18} /> สร้างรายการตั้งเวลา</button>
+          </div>
         )}
       </div>
 
@@ -241,6 +259,7 @@ export default function BillingCenter({ mode, currentUser, notify, backendOnline
                       {invoice.status === "draft" && canManage && <button className="icon-text" onClick={() => issueInvoice(invoice)} disabled={busy}><CheckCircle2 size={15} /> ออกเอกสาร</button>}
                       {["issued", "partially_paid"].includes(invoice.status) && canManage && <button className="icon-text primary-action" onClick={() => setPaymentInvoice(invoice)} disabled={busy}><HandCoins size={15} /> รับชำระ</button>}
                       {["issued", "partially_paid", "paid"].includes(invoice.status) && canManage && <button className="icon-text" onClick={() => setNoteInvoice(invoice)} disabled={busy}><FilePlus size={15} /> ลด/เพิ่มหนี้</button>}
+                      {["issued", "partially_paid", "paid"].includes(invoice.status) && canManage && <button className="icon-text" onClick={() => setDeliveryInvoice(invoice)} disabled={busy}><Truck size={15} /> ส่งของ</button>}
                       {invoice.number && <button className="icon-text" onClick={() => openPreview("invoice", invoice.id)} disabled={busy}><Printer size={15} /> พิมพ์</button>}
                       {["draft", "issued"].includes(invoice.status) && invoice.paidAmount === 0 && canManage && <button className="icon-text" onClick={() => setVoidTarget({ kind: "invoice", id: invoice.id, label: invoice.number || "ฉบับร่าง" })} disabled={busy}><Ban size={15} /> ยกเลิก</button>}
                     </div>
@@ -310,7 +329,54 @@ export default function BillingCenter({ mode, currentUser, notify, backendOnline
         </div>
       )}
 
+      {activeView === "deliveries" && (
+        <div style={{ overflowX: "auto" }}>
+          <table className="data-table" style={{ width: "100%", minWidth: 680 }}>
+            <thead><tr><th>เลขที่</th><th>ลูกค้า</th><th>อ้างอิงใบแจ้งหนี้</th><th>วันที่ส่ง</th><th>ผู้รับ</th><th>สถานะ</th><th style={{ textAlign: "right" }}>จัดการ</th></tr></thead>
+            <tbody>
+              {deliveries.map((d) => (
+                <tr key={d.id}>
+                  <td style={{ fontWeight: 600 }}>{d.number}</td><td>{d.customer}</td><td>{d.invoiceNumber || "-"}</td><td>{thaiDate(d.deliveryDate)}</td><td>{d.recipientName || "-"}</td>
+                  <td><StatusBadge meta={{ issued: { label: "ออกแล้ว", color: "#2563eb" }, delivered: { label: "ส่งสำเร็จ", color: "#16a34a" }, void: { label: "ยกเลิก", color: "#dc2626" } }[d.status]} /></td>
+                  <td><div style={{ display: "flex", gap: 6, justifyContent: "flex-end", flexWrap: "wrap" }}>
+                    <button className="icon-text" onClick={() => openPreview("delivery", d.id)} disabled={busy}><Printer size={15} /> พิมพ์</button>
+                    {d.status === "issued" && canManage && <button className="icon-text" onClick={() => runAction(() => api.deliverDeliveryNote(d.id), "ยืนยันการส่งแล้ว")} disabled={busy}><CheckCircle2 size={15} /> ยืนยันส่ง</button>}
+                    {d.status !== "void" && canManage && <button className="icon-text" onClick={() => setVoidTarget({ kind: "delivery", id: d.id, label: d.number })} disabled={busy}><Ban size={15} /> ยกเลิก</button>}
+                  </div></td>
+                </tr>
+              ))}
+              {!deliveries.length && <tr><td colSpan={7} style={{ textAlign: "center", padding: 32, color: "#94a3b8" }}>{loading ? "กำลังโหลด..." : "ยังไม่มีใบส่งของ"}</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {activeView === "recurring" && (
+        <div style={{ overflowX: "auto" }}>
+          <table className="data-table" style={{ width: "100%", minWidth: 680 }}>
+            <thead><tr><th>ชื่อรายการ</th><th>ลูกค้า</th><th>รอบ</th><th>รอบถัดไป</th><th style={{ textAlign: "right" }}>สร้างแล้ว</th><th>สถานะ</th><th style={{ textAlign: "right" }}>จัดการ</th></tr></thead>
+            <tbody>
+              {recurring.map((r) => (
+                <tr key={r.id}>
+                  <td style={{ fontWeight: 600 }}>{r.name}</td><td>{r.customer}</td>
+                  <td>{{ monthly: "รายเดือน", quarterly: "ราย 3 เดือน", yearly: "รายปี" }[r.interval]}</td>
+                  <td>{thaiDate(r.nextRunDate)}</td><td style={{ textAlign: "right" }}>{r.generatedCount}</td>
+                  <td><StatusBadge meta={r.active ? { label: "ทำงาน", color: "#16a34a" } : { label: "พัก", color: "#64748b" }} /></td>
+                  <td><div style={{ display: "flex", gap: 6, justifyContent: "flex-end", flexWrap: "wrap" }}>
+                    {canManage && <button className="icon-text" onClick={() => runAction(async () => { const g = await api.generateRecurring(r.id); notify(`สร้างใบแจ้งหนี้ฉบับร่าง ${money(g.data.grandTotal)} บาท`); })} disabled={busy}><PlayCircle size={15} /> สร้างตอนนี้</button>}
+                    {canManage && <button className="icon-text" onClick={() => runAction(() => api.updateRecurringInvoice(r.id, { active: !r.active, version: r.version }), r.active ? "พักรายการแล้ว" : "เปิดใช้งานแล้ว")} disabled={busy}>{r.active ? "พัก" : "เปิด"}</button>}
+                  </div></td>
+                </tr>
+              ))}
+              {!recurring.length && <tr><td colSpan={7} style={{ textAlign: "center", padding: 32, color: "#94a3b8" }}>{loading ? "กำลังโหลด..." : "ยังไม่มีรายการตั้งเวลา"}</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       {formOpen && <InvoiceForm seed={formSeed} notify={notify} onClose={() => { setFormOpen(false); setFormSeed(null); }} onSaved={async () => { setFormOpen(false); setFormSeed(null); await refresh(); }} />}
+      {deliveryInvoice && <DeliveryForm invoice={deliveryInvoice.id ? deliveryInvoice : null} notify={notify} onClose={() => setDeliveryInvoice(null)} onSaved={async () => { setDeliveryInvoice(null); setView("deliveries"); await refresh(); }} />}
+      {recurringOpen && <RecurringForm notify={notify} onClose={() => setRecurringOpen(false)} onSaved={async () => { setRecurringOpen(false); await refresh(); }} />}
 
       {paymentInvoice && (
         <RecordPaymentModal invoice={paymentInvoice} notify={notify} onClose={() => setPaymentInvoice(null)}
@@ -325,13 +391,15 @@ export default function BillingCenter({ mode, currentUser, notify, backendOnline
       {voidTarget && (
         <VoidModal target={voidTarget} onClose={() => setVoidTarget(null)}
           onConfirm={async (reason) => {
-            const voider = voidTarget.kind === "invoice" ? api.voidInvoice : voidTarget.kind === "receipt" ? api.voidReceipt : api.voidNote;
+            const voider = { invoice: api.voidInvoice, receipt: api.voidReceipt, note: api.voidNote, delivery: api.voidDeliveryNote }[voidTarget.kind];
             const ok = await runAction(() => voider(voidTarget.id, reason), "ยกเลิกเอกสารแล้ว");
             if (ok) setVoidTarget(null);
           }} />
       )}
 
-      {preview && <DocumentPreview preview={preview} onClose={() => setPreview(null)} notify={notify} />}
+      {preview && (preview.type === "delivery"
+        ? <DeliveryPreview data={preview.data} onClose={() => setPreview(null)} />
+        : <DocumentPreview preview={preview} onClose={() => setPreview(null)} notify={notify} />)}
     </div>
   );
 }
@@ -598,6 +666,179 @@ function VoidModal({ target, onClose, onConfirm }) {
   );
 }
 
+function DeliveryForm({ invoice, notify, onClose, onSaved }) {
+  const [customers, setCustomers] = useState([]);
+  const [issuers, setIssuers] = useState([]);
+  const [issuerId, setIssuerId] = useState("");
+  const [customerId, setCustomerId] = useState("");
+  const [name, setName] = useState("");
+  const [deliveryDate, setDeliveryDate] = useState(todayIso());
+  const [recipientName, setRecipientName] = useState("");
+  const [vehicleNote, setVehicleNote] = useState("");
+  const [invoiceId, setInvoiceId] = useState(invoice?.id || null);
+  const [lines, setLines] = useState([{ id: "d-0", productId: null, description: "", qty: 1, unit: "ชิ้น" }]);
+  const [productSearch, setProductSearch] = useState("");
+  const [results, setResults] = useState([]);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const [cr, ir] = await Promise.all([api.customers(), api.issuerCompanies()]);
+        setCustomers(cr.data); setIssuers(ir.data);
+        const pref = ir.data.find((i) => i.isDefault) || ir.data[0];
+        if (pref) setIssuerId(pref.id);
+        if (invoice?.id) {
+          const { data } = await api.invoice(invoice.id);
+          setInvoiceId(invoice.id);
+          setCustomerId(data.customer_id); setName(data.customer?.name || data.customer_snapshot?.name || "");
+          setLines((data.lines || []).map((li, idx) => ({ id: `iv-${idx}`, productId: li.product_id || null, description: li.description, qty: num(li.quantity), unit: li.unit })));
+        }
+      } catch (e) { notify(e.message); }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const applyCustomer = (id) => { setCustomerId(id); const c = customers.find((x) => x.id === id); if (c) setName(c.name || ""); };
+  const searchProducts = async (v) => { setProductSearch(v); if (v.trim().length < 2) { setResults([]); return; } try { setResults((await api.searchProducts(v.trim())).data.slice(0, 8)); } catch { setResults([]); } };
+  const addProduct = (p) => { setLines((c) => [...c, { id: `p-${p.id}-${c.length}`, productId: p.id, description: p.name, qty: 1, unit: p.unit }]); setProductSearch(""); setResults([]); };
+  const update = (id, patch) => setLines((c) => c.map((l) => (l.id === id ? { ...l, ...patch } : l)));
+
+  const save = async () => {
+    if (!issuerId) return notify("เลือกบริษัทผู้ออกเอกสาร");
+    if (!customerId && !name.trim()) return notify("เลือกลูกค้า");
+    const valid = lines.filter((l) => l.description.trim() && num(l.qty) > 0);
+    if (!valid.length) return notify("เพิ่มรายการอย่างน้อย 1 รายการ");
+    setSaving(true);
+    try {
+      await api.createDeliveryNote({
+        issuerCompanyId: issuerId, invoiceId: invoiceId || undefined,
+        customer: { id: customerId || undefined, name: name.trim() }, deliveryDate, recipientName: recipientName || null, vehicleNote: vehicleNote || null,
+        lines: valid.map((l) => ({ productId: l.productId || undefined, description: l.description.trim(), quantity: String(l.qty), unit: l.unit || "ชิ้น" })),
+      });
+      notify("ออกใบส่งของแล้ว");
+      await onSaved();
+    } catch (e) { notify(e.message); } finally { setSaving(false); }
+  };
+
+  return (
+    <div style={overlayStyle} onClick={onClose}><div style={cardStyle} onClick={(e) => e.stopPropagation()}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}><h2 style={{ margin: 0, display: "flex", gap: 8, alignItems: "center" }}><Truck size={20} /> สร้างใบส่งของ</h2><button className="icon-button" onClick={onClose}><X size={20} /></button></div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(200px,1fr))", gap: 12, marginBottom: 10 }}>
+        <label>ผู้ออกเอกสาร<select value={issuerId} onChange={(e) => setIssuerId(e.target.value)} style={{ width: "100%" }}>{issuers.map((i) => <option key={i.id} value={i.id}>{i.legalName}</option>)}</select></label>
+        <label>ลูกค้า<select value={customerId} onChange={(e) => applyCustomer(e.target.value)} style={{ width: "100%" }}><option value="">— เลือก —</option>{customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
+        <label>วันที่ส่ง<input type="date" value={deliveryDate} onChange={(e) => setDeliveryDate(e.target.value)} style={{ width: "100%" }} /></label>
+        <label>ผู้รับสินค้า<input value={recipientName} onChange={(e) => setRecipientName(e.target.value)} style={{ width: "100%" }} /></label>
+        <label>ทะเบียนรถ/หมายเหตุ<input value={vehicleNote} onChange={(e) => setVehicleNote(e.target.value)} style={{ width: "100%" }} /></label>
+      </div>
+      <div style={{ position: "relative", marginBottom: 8 }}>
+        <label className="search-input" style={{ width: "100%" }}><Search size={18} /><input value={productSearch} onChange={(e) => searchProducts(e.target.value)} placeholder="ค้นหาสินค้าเพื่อเพิ่ม (ตัดสต๊อก)" /></label>
+        {results.length > 0 && <div style={{ position: "absolute", zIndex: 5, background: "#fff", color: "#0f172a", border: "1px solid #e2e8f0", borderRadius: 10, width: "100%", maxHeight: 200, overflowY: "auto" }}>{results.map((p) => <button key={p.id} style={{ display: "block", width: "100%", textAlign: "left", padding: "8px 12px", border: "none", background: "none", cursor: "pointer" }} onClick={() => addProduct(p)}>{p.name}{p.trackStock ? ` · คงเหลือ ${p.stockOnHand}` : ""}</button>)}</div>}
+      </div>
+      <div style={{ overflowX: "auto", marginBottom: 8 }}>
+        <table style={{ width: "100%", minWidth: 480, borderCollapse: "collapse" }}>
+          <thead><tr style={{ textAlign: "left", borderBottom: "1px solid #e2e8f0" }}><th>รายการ</th><th style={{ width: 90 }}>จำนวน</th><th style={{ width: 90 }}>หน่วย</th><th /></tr></thead>
+          <tbody>
+            {lines.map((l) => (
+              <tr key={l.id} style={{ borderBottom: "1px solid #f1f5f9" }}>
+                <td><input value={l.description} onChange={(e) => update(l.id, { description: e.target.value })} style={{ width: "100%" }} /></td>
+                <td><input type="number" min={0} step="0.0001" value={l.qty} onChange={(e) => update(l.id, { qty: e.target.value })} style={{ width: "100%" }} /></td>
+                <td><input value={l.unit} onChange={(e) => update(l.id, { unit: e.target.value })} style={{ width: "100%" }} /></td>
+                <td><button className="icon-button" onClick={() => setLines((c) => c.filter((x) => x.id !== l.id))}><Trash2 size={16} /></button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <button className="icon-text" onClick={() => setLines((c) => [...c, { id: `m-${c.length}-${Date.now()}`, productId: null, description: "", qty: 1, unit: "ชิ้น" }])}><Plus size={16} /> เพิ่มรายการ</button>
+      <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 14 }}><button className="secondary-button" onClick={onClose} disabled={saving}>ยกเลิก</button><button className="primary-button" onClick={save} disabled={saving}>{saving ? "กำลังบันทึก..." : "ออกใบส่งของ"}</button></div>
+    </div></div>
+  );
+}
+
+function RecurringForm({ notify, onClose, onSaved }) {
+  const [customers, setCustomers] = useState([]);
+  const [issuers, setIssuers] = useState([]);
+  const [issuerId, setIssuerId] = useState("");
+  const [name, setName] = useState("");
+  const [customerId, setCustomerId] = useState("");
+  const [interval, setInterval] = useState("monthly");
+  const [startDate, setStartDate] = useState(todayIso());
+  const [dueDays, setDueDays] = useState(30);
+  const [vat, setVat] = useState(7);
+  const [lines, setLines] = useState([{ id: "r-0", description: "", unit: "เดือน", qty: 1, price: 0, discountSteps: [], discount: 0 }]);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => { (async () => { try { const [cr, ir] = await Promise.all([api.customers(), api.issuerCompanies()]); setCustomers(cr.data); setIssuers(ir.data); const p = ir.data.find((i) => i.isDefault) || ir.data[0]; if (p) setIssuerId(p.id); } catch (e) { notify(e.message); } })(); /* eslint-disable-next-line */ }, []);
+  const totals = useMemo(() => computeTotals(lines, vat, false), [lines, vat]);
+  const save = async () => {
+    if (!name.trim()) return notify("ตั้งชื่อรายการ");
+    if (!customerId) return notify("เลือกลูกค้า");
+    const valid = lines.filter((l) => l.description.trim() && num(l.qty) > 0);
+    if (!valid.length) return notify("เพิ่มรายการอย่างน้อย 1 รายการ");
+    setSaving(true);
+    try {
+      await api.createRecurringInvoice({ name: name.trim(), issuerCompanyId: issuerId, customerId, taxRate: String(vat), taxInclusive: false, dueDays: Number(dueDays), interval, startDate, lines: valid.map((l) => ({ description: l.description.trim(), quantity: String(l.qty), unit: l.unit || "หน่วย", unitPrice: String(l.price), discountSteps: lineDiscountSteps(l).map(String) })) });
+      notify("สร้างรายการตั้งเวลาแล้ว");
+      await onSaved();
+    } catch (e) { notify(e.message); } finally { setSaving(false); }
+  };
+  return (
+    <div style={overlayStyle} onClick={onClose}><div style={cardStyle} onClick={(e) => e.stopPropagation()}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}><h2 style={{ margin: 0, display: "flex", gap: 8, alignItems: "center" }}><Repeat size={20} /> รายการตั้งเวลาออกใบแจ้งหนี้</h2><button className="icon-button" onClick={onClose}><X size={20} /></button></div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(200px,1fr))", gap: 12, marginBottom: 10 }}>
+        <label>ชื่อรายการ<input value={name} onChange={(e) => setName(e.target.value)} style={{ width: "100%" }} /></label>
+        <label>ผู้ออกเอกสาร<select value={issuerId} onChange={(e) => setIssuerId(e.target.value)} style={{ width: "100%" }}>{issuers.map((i) => <option key={i.id} value={i.id}>{i.legalName}</option>)}</select></label>
+        <label>ลูกค้า<select value={customerId} onChange={(e) => setCustomerId(e.target.value)} style={{ width: "100%" }}><option value="">— เลือก —</option>{customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
+        <label>รอบ<select value={interval} onChange={(e) => setInterval(e.target.value)} style={{ width: "100%" }}><option value="monthly">รายเดือน</option><option value="quarterly">ราย 3 เดือน</option><option value="yearly">รายปี</option></select></label>
+        <label>เริ่มรอบแรก<input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} style={{ width: "100%" }} /></label>
+        <label>ครบกำหนด (วัน)<input type="number" value={dueDays} onChange={(e) => setDueDays(e.target.value)} style={{ width: "100%" }} /></label>
+        <label>VAT %<input type="number" value={vat} onChange={(e) => setVat(e.target.value)} style={{ width: "100%" }} /></label>
+      </div>
+      <LineEditor lines={lines} setLines={setLines} />
+      <button className="icon-text" onClick={() => setLines((c) => [...c, { id: `r-${c.length}-${Date.now()}`, description: "", unit: "หน่วย", qty: 1, price: 0, discountSteps: [], discount: 0 }])}><Plus size={16} /> เพิ่มรายการ</button>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 12 }}>
+        <span>รวมต่อรอบ: <strong>{money(totals.total)}</strong> บาท</span>
+        <div style={{ display: "flex", gap: 10 }}><button className="secondary-button" onClick={onClose} disabled={saving}>ยกเลิก</button><button className="primary-button" onClick={save} disabled={saving}>บันทึก</button></div>
+      </div>
+    </div></div>
+  );
+}
+
+function DeliveryPreview({ data, onClose }) {
+  const paperRef = useRef(null);
+  const issuer = data.issuer_snapshot || {};
+  const customer = data.customer || data.customer_snapshot || {};
+  return (
+    <div style={{ ...overlayStyle, zIndex: 70 }} onClick={onClose}><div style={{ ...cardStyle, width: "min(880px,100%)", padding: 0 }} onClick={(e) => e.stopPropagation()}>
+      <div style={{ display: "flex", justifyContent: "space-between", padding: "12px 16px", borderBottom: "1px solid #e2e8f0" }}><strong>ใบส่งของ {data.delivery_number}</strong><div style={{ display: "flex", gap: 8 }}><button className="icon-text" onClick={() => window.print()}><Printer size={16} /> พิมพ์</button><button className="icon-button" onClick={onClose}><X size={20} /></button></div></div>
+      <div style={{ maxHeight: "78vh", overflowY: "auto", background: "#f1f5f9", padding: 16 }}>
+        <div className="quotation-document printable-area" data-pdf-document ref={paperRef} style={{ "--paper-page-count": 1 }}>
+          <section className="quotation-paper quotation-page first-page" data-pdf-page>
+            <div className="paper-topline" />
+            <header className="paper-header">
+              <div className="paper-brand">{issuer.logoData && <img src={issuer.logoData} alt={issuer.legalName} />}<div><strong>{issuer.legalName}</strong>{issuer.address && <span>{issuer.address}</span>}{issuer.phone && <span>โทร. {issuer.phone}</span>}</div></div>
+              <div className="paper-title"><h1>ใบส่งของ</h1><strong>DELIVERY NOTE</strong><span>เลขที่ {data.delivery_number}</span><span>วันที่ {thaiDate(data.delivery_date)}</span>{data.invoice_snapshot?.invoiceNumber && <span>อ้างอิงใบแจ้งหนี้ {data.invoice_snapshot.invoiceNumber}</span>}</div>
+            </header>
+            <section className="paper-customer">
+              <div><span>ผู้รับสินค้า / Deliver to</span><strong>{customer.name || "-"}</strong><p>{customer.address || "-"}</p></div>
+              <div><p><b>ผู้รับ</b> {data.recipient_name || "-"}</p><p><b>ทะเบียนรถ/หมายเหตุ</b> {data.vehicle_note || "-"}</p></div>
+            </section>
+            <table className="paper-table">
+              <thead><tr><th>ลำดับ</th><th>รายการ</th><th>จำนวน</th><th>หน่วย</th></tr></thead>
+              <tbody>{(data.lines || []).map((l, i) => <tr key={l.id || i}><td>{i + 1}</td><td>{l.description}</td><td>{Number(l.quantity).toLocaleString("th-TH")}</td><td>{l.unit}</td></tr>)}</tbody>
+            </table>
+            <footer className="paper-signatures" style={{ marginTop: 24 }}>
+              <div><span>ลงชื่อ ..................... ผู้ส่งสินค้า</span><strong>( {data.sales_person_name || "................"} )</strong></div>
+              <div><span>ลงชื่อ ..................... ผู้รับสินค้า</span><strong>( ..................... )</strong><small>วันที่ ....../....../......</small></div>
+            </footer>
+            <div className="paper-footer"><span>{issuer.quotationFooter || issuer.legalName}</span></div>
+          </section>
+        </div>
+      </div>
+    </div></div>
+  );
+}
+
 function DocumentPreview({ preview, onClose, notify }) {
   const paperRef = useRef(null);
   const [exporting, setExporting] = useState(false);
@@ -723,7 +964,7 @@ function DocumentPreview({ preview, onClose, notify }) {
                     <div className="paper-closing">
                       <div className="paper-bottom">
                         <section className="paper-notes">
-                          {type === "invoice" && <><h3>หมายเหตุ / Remarks</h3>{[data.credit_terms, data.delivery_terms, data.notes].filter(Boolean).map((t, i) => <p key={i}>{i + 1}. {t}</p>)}{summary.outstanding > 0 && <p>ยอดคงค้าง {money(summary.outstanding)} บาท</p>}</>}
+                          {type === "invoice" && <><h3>หมายเหตุ / Remarks</h3>{[data.credit_terms, data.delivery_terms, data.notes].filter(Boolean).map((t, i) => <p key={i}>{i + 1}. {t}</p>)}{summary.outstanding > 0 && <p>ยอดคงค้าง {money(summary.outstanding)} บาท</p>}{data.promptPay && <p style={{ marginTop: 6 }}><strong>ชำระผ่าน PromptPay</strong> {data.promptPay.promptpayId} · ยอด {money(data.promptPay.amount)} บาท (สแกน/โอนผ่านแอปธนาคาร)</p>}</>}
                           {type === "note" && <><h3>เหตุผลการออกเอกสาร</h3><p>{data.reason}</p><p>อ้างอิงใบกำกับภาษีเลขที่ {invoiceSnap.invoiceNumber} มูลค่า {money(invoiceSnap.grandTotal)} บาท</p></>}
                           {type === "receipt" && <><h3>รายละเอียดการรับชำระ</h3><p>ช่องทาง: {paymentMethodThai[data.payment_method] || data.payment_method}</p>{data.payment_reference && <p>อ้างอิง: {data.payment_reference}</p>}{data.note && <p>หมายเหตุ: {data.note}</p>}</>}
                         </section>
