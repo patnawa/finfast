@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: docker compose config --quiet
+        env:
+          POSTGRES_PASSWORD: ci-postgres-password
+          INITIAL_ADMIN_PASSWORD: CiAdminStart!2026
+          APP_BIND_IP: 127.0.0.1
+          COOKIE_SECURE: "false"
+          HTTPS_ONLY: "false"
+      - name: Start production stack
+        run: docker compose up -d --build --wait
+        env:
+          POSTGRES_PASSWORD: ci-postgres-password
+          INITIAL_ADMIN_PASSWORD: CiAdminStart!2026
+          APP_BIND_IP: 127.0.0.1
+          COOKIE_SECURE: "false"
+          HTTPS_ONLY: "false"
+      - name: Seed test catalog
+        run: docker compose exec -T app node scripts/seed_database.js
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+        env:
+          E2E_ADMIN_PASSWORD: CiAdminStart!2026
+          E2E_CHANGED_PASSWORD: CiAdminChanged!2026
+      - name: Collect container logs
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Stop stack
+        if: always()
+        run: docker compose down -v

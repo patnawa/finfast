@@ -1,0 +1,70 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      POSTGRES_DB: finfast
+      POSTGRES_USER: finfast
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required - set a strong password in .env}
+    volumes:
+      - finfast_postgres:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5434:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U finfast -d finfast"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  app:
+    build: .
+    restart: unless-stopped
+    stop_grace_period: 40s
+    logging: *default-logging
+    environment:
+      NODE_ENV: production
+      PORT: 3001
+      DATABASE_URL: postgresql://finfast:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required - set a strong password in .env}@db:5432/finfast
+      DATABASE_SSL: "false"
+      DB_POOL_MAX: ${DB_POOL_MAX:-20}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3001}
+      AUTH_COOKIE_NAME: ${AUTH_COOKIE_NAME:-finfast_session}
+      SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-8}
+      ONLINE_WINDOW_MINUTES: ${ONLINE_WINDOW_MINUTES:-5}
+      AUDIT_RETENTION_DAYS: ${AUDIT_RETENTION_DAYS:-2555}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      HTTPS_ONLY: ${HTTPS_ONLY:-true}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-https://sales.finfast-thailand.com}
+      TRUST_PROXY: ${TRUST_PROXY:-192.168.10.18}
+      INITIAL_ADMIN_EMAIL: ${INITIAL_ADMIN_EMAIL:-admin@finfast.local}
+      INITIAL_ADMIN_USERNAME: ${INITIAL_ADMIN_USERNAME:-admin}
+      INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD}
+      SAP_B1_ENABLED: ${SAP_B1_ENABLED:-false}
+      SAP_B1_BASE_URL: ${SAP_B1_BASE_URL:-}
+      SAP_B1_COMPANY_DB: ${SAP_B1_COMPANY_DB:-}
+      SAP_B1_USERNAME: ${SAP_B1_USERNAME:-}
+      SAP_B1_PASSWORD: ${SAP_B1_PASSWORD:-}
+      SAP_B1_VERIFY_TLS: ${SAP_B1_VERIFY_TLS:-true}
+      SAP_B1_DEFAULT_TAX_CODE: ${SAP_B1_DEFAULT_TAX_CODE:-O7}
+      SAP_B1_DEFAULT_WAREHOUSE: ${SAP_B1_DEFAULT_WAREHOUSE:-01}
+    ports:
+      - "${APP_BIND_IP:-192.168.10.15}:${APP_PORT:-5000}:3001"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/api/health',{signal:AbortSignal.timeout(4000)}).then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+volumes:
+  finfast_postgres:
