@@ -36,6 +36,10 @@ export default function ReportsCenter({ notify, backendOnline }) {
   const [cashflow, setCashflow] = useState(null);
   const [apAging, setApAging] = useState(null);
   const [pp30, setPp30] = useState(null);
+  const [gl, setGl] = useState(null);
+  const [periods, setPeriods] = useState(null);
+  const [periodForm, setPeriodForm] = useState({ year: new Date().getUTCFullYear(), month: new Date().getUTCMonth() + 1, note: "" });
+  const [auditIntegrity, setAuditIntegrity] = useState(null);
   const [followup, setFollowup] = useState(null);
   const [customers, setCustomers] = useState([]);
   const [statementCustomer, setStatementCustomer] = useState("");
@@ -60,6 +64,9 @@ export default function ReportsCenter({ notify, backendOnline }) {
       else if (tab === "cashflow") setCashflow((await api.cashFlowForecast()).data);
       else if (tab === "apaging") setApAging(await api.apAging());
       else if (tab === "pp30") setPp30((await api.pp30({ dateFrom, dateTo })).data);
+      else if (tab === "gl") setGl(await api.glJournal({ dateFrom, dateTo }));
+      else if (tab === "period") setPeriods((await api.accountingPeriods()).data);
+      else if (tab === "audit") setAuditIntegrity((await api.auditIntegrity()).data);
       else if (tab === "followup") setFollowup((await api.quoteFollowup(30)).data);
       else if (tab === "statement") setCustomers((await api.customers()).data);
     } catch (error) {
@@ -100,7 +107,7 @@ export default function ReportsCenter({ notify, backendOnline }) {
   return (
     <div className="panel">
       <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
-        {[["dashboard", "สรุปการเงิน"], ["cashflow", "กระแสเงินสด"], ["aging", "ลูกหนี้คงค้าง"], ["apaging", "เจ้าหนี้คงค้าง"], ["pp30", "ภ.พ.30"], ["inputvat", "ภาษีซื้อ"], ["analytics", "วิเคราะห์การขาย"], ["followup", "ติดตามใบเสนอราคา"], ["lowstock", "สินค้าใกล้หมด"], ["statement", "ใบแจ้งยอดลูกค้า"]].map(([id, label]) => (
+        {[["dashboard", "สรุปการเงิน"], ["cashflow", "กระแสเงินสด"], ["aging", "ลูกหนี้คงค้าง"], ["apaging", "เจ้าหนี้คงค้าง"], ["vat", "ภาษีขาย (ภ.พ.30)"], ["pp30", "สรุป ภ.พ.30"], ["inputvat", "ภาษีซื้อ"], ["gl", "สมุดรายวัน (GL)"], ["period", "ปิดงวดบัญชี"], ["audit", "ตรวจสอบ Audit"], ["analytics", "วิเคราะห์การขาย"], ["followup", "ติดตามใบเสนอราคา"], ["lowstock", "สินค้าใกล้หมด"], ["statement", "ใบแจ้งยอดลูกค้า"]].map(([id, label]) => (
           <button key={id} className={tab === id ? "primary-button compact" : "icon-text"} onClick={() => setTab(id)}>
             {label}
           </button>
@@ -165,13 +172,16 @@ export default function ReportsCenter({ notify, backendOnline }) {
           {vat && (
             <>
               <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 14 }}>
-                <Card icon={FileText} label="มูลค่าสินค้า/บริการ" value={`${money(vat.summary.taxBase)} ฿`} tone="#2563eb" sub={`${vat.summary.count} รายการ`} />
+                <Card icon={FileText} label="มูลค่าสินค้า/บริการ" value={`${money(vat.summary.taxBase)} ฿`} tone="#2563eb" sub={`${vat.summary.count} รายการ · ตามจุดความรับผิด (tax point)`} />
                 <Card icon={TrendingUp} label="ภาษีขาย (VAT)" value={`${money(vat.summary.taxAmount)} ฿`} tone="#16a34a" />
                 <Card icon={Wallet} label="รวมทั้งสิ้น" value={`${money(vat.summary.total)} ฿`} tone="#7c3aed" />
+                {(vat.summary.missingTaxIdCount > 0 || vat.summary.invalidTaxIdCount > 0) && (
+                  <Card icon={AlertTriangle} label="เลขผู้เสียภาษีต้องแก้ไข" value={`${vat.summary.missingTaxIdCount + vat.summary.invalidTaxIdCount} ใบ`} tone="#dc2626" sub={`ขาด ${vat.summary.missingTaxIdCount} · ไม่ถูกต้อง ${vat.summary.invalidTaxIdCount}`} />
+                )}
               </div>
               <div style={{ overflowX: "auto" }}>
                 <table className="data-table" style={{ width: "100%", minWidth: 720 }}>
-                  <thead><tr><th>วันที่</th><th>เลขที่</th><th>ประเภท</th><th>ลูกค้า</th><th>เลขผู้เสียภาษี</th><th style={{ textAlign: "right" }}>มูลค่า</th><th style={{ textAlign: "right" }}>ภาษี</th></tr></thead>
+                  <thead><tr><th>วันที่ (tax point)</th><th>เลขที่</th><th>ประเภท</th><th>ลูกค้า</th><th>เลขผู้เสียภาษี</th><th style={{ textAlign: "right" }}>มูลค่า</th><th style={{ textAlign: "right" }}>ภาษี</th></tr></thead>
                   <tbody>
                     {vat.data.map((row, index) => (
                       <tr key={`${row.number}-${index}`}>
@@ -179,7 +189,10 @@ export default function ReportsCenter({ notify, backendOnline }) {
                         <td style={{ fontWeight: 600 }}>{row.number}</td>
                         <td>{typeThai(row.type)}</td>
                         <td>{row.customerName || "-"}</td>
-                        <td>{row.customerTaxId || "-"}</td>
+                        <td style={{ color: row.taxIdMissing || row.taxIdInvalid ? "#dc2626" : undefined, fontWeight: row.taxIdMissing || row.taxIdInvalid ? 600 : undefined }}>
+                          {row.customerTaxId || "⚠ ไม่มีเลขผู้เสียภาษี"}
+                          {row.taxIdInvalid && " ⚠ ไม่ถูกต้อง"}
+                        </td>
                         <td style={{ textAlign: "right", color: row.taxBase < 0 ? "#dc2626" : undefined }}>{money(row.taxBase)}</td>
                         <td style={{ textAlign: "right", color: row.taxAmount < 0 ? "#dc2626" : undefined }}>{money(row.taxAmount)}</td>
                       </tr>
@@ -193,7 +206,7 @@ export default function ReportsCenter({ notify, backendOnline }) {
         </>
       )}
 
-      {(tab === "inputvat" || tab === "netvat" || tab === "analytics" || tab === "pp30") && (
+      {(tab === "inputvat" || tab === "netvat" || tab === "analytics" || tab === "pp30" || tab === "gl") && (
         <div style={{ display: "flex", gap: 10, alignItems: "flex-end", flexWrap: "wrap", marginBottom: 14 }}>
           <label>ตั้งแต่<input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} style={{ display: "block" }} /></label>
           <label>ถึง<input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} style={{ display: "block" }} /></label>
@@ -240,6 +253,68 @@ export default function ReportsCenter({ notify, backendOnline }) {
           <Card icon={TrendingUp} label="ยอดขาย · ภาษีขาย" value={`${money(pp30.sales.tax)} ฿`} tone="#2563eb" sub={`ฐาน ${money(pp30.sales.base)} ฿`} />
           <Card icon={FileText} label="ยอดซื้อ · ภาษีซื้อ" value={`${money(pp30.purchases.tax)} ฿`} tone="#16a34a" sub={`ฐาน ${money(pp30.purchases.base)} ฿`} />
           <Card icon={Wallet} label={pp30.netVatPayable > 0 ? "ภาษีที่ต้องชำระ (ภ.พ.30)" : "ภาษียกไป/ขอคืน"} value={`${money(pp30.netVatPayable > 0 ? pp30.netVatPayable : pp30.netVatCredit)} ฿`} tone={pp30.netVatPayable > 0 ? "#dc2626" : "#16a34a"} />
+        </div>
+      )}
+
+      {tab === "gl" && gl && (
+        <>
+          <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 14, alignItems: "center" }}>
+            <Card icon={FileText} label="เดบิตรวม" value={`${money(gl.totals.debit)} ฿`} tone="#2563eb" />
+            <Card icon={FileText} label="เครดิตรวม" value={`${money(gl.totals.credit)} ฿`} tone="#16a34a" />
+            <Card icon={gl.balanced ? Wallet : AlertTriangle} label="สมดุล (Dr = Cr)" value={gl.balanced ? "สมดุล ✓" : "ไม่สมดุล ✗"} tone={gl.balanced ? "#16a34a" : "#dc2626"} />
+            <a className="icon-text" href={api.glJournalCsvUrl({ dateFrom, dateTo })} style={{ marginLeft: "auto" }}><FileSpreadsheet size={16} /> ดาวน์โหลด CSV (FlowAccount/PEAK/Express)</a>
+          </div>
+          <div style={{ overflowX: "auto" }}>
+            <table className="data-table" style={{ width: "100%", minWidth: 820 }}>
+              <thead><tr><th>วันที่</th><th>เอกสาร</th><th>รหัสบัญชี</th><th>ชื่อบัญชี</th><th style={{ textAlign: "right" }}>เดบิต</th><th style={{ textAlign: "right" }}>เครดิต</th><th>คู่ค้า</th></tr></thead>
+              <tbody>
+                {gl.data.map((row, i) => (<tr key={i}><td>{thaiDate(row.date)}</td><td>{row.docNumber}</td><td>{row.accountCode}</td><td>{row.accountName}</td><td style={{ textAlign: "right" }}>{Number(row.debit) ? money(row.debit) : ""}</td><td style={{ textAlign: "right" }}>{Number(row.credit) ? money(row.credit) : ""}</td><td>{row.party}</td></tr>))}
+                {!gl.data.length && <tr><td colSpan={7} style={{ textAlign: "center", padding: 28, color: "#94a3b8" }}>ไม่มีรายการในช่วงนี้</td></tr>}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+
+      {tab === "period" && (
+        <>
+          <p style={{ color: "#64748b", marginTop: 0 }}>ปิดงวดบัญชีหลังยื่น ภ.พ.30/ภ.ง.ด. เพื่อป้องกันการแก้ไขหรือยกเลิกเอกสารย้อนหลังในงวดที่ยื่นแล้ว (การรับชำระเงินในงวดที่เปิดอยู่ยังทำได้ตามปกติ)</p>
+          <div style={{ display: "flex", gap: 10, alignItems: "flex-end", flexWrap: "wrap", marginBottom: 16, background: "rgba(148,163,184,0.08)", padding: 12, borderRadius: 12 }}>
+            <label>ปี (ค.ศ.)<input type="number" value={periodForm.year} onChange={(e) => setPeriodForm((f) => ({ ...f, year: Number(e.target.value) }))} style={{ display: "block", width: 100 }} /></label>
+            <label>เดือน<input type="number" min={1} max={12} value={periodForm.month} onChange={(e) => setPeriodForm((f) => ({ ...f, month: Number(e.target.value) }))} style={{ display: "block", width: 80 }} /></label>
+            <label style={{ flex: 1, minWidth: 180 }}>หมายเหตุ<input value={periodForm.note} onChange={(e) => setPeriodForm((f) => ({ ...f, note: e.target.value }))} placeholder="เช่น ยื่น ภ.พ.30 แล้ว" style={{ display: "block", width: "100%" }} /></label>
+            <button className="primary-button compact" onClick={async () => { try { await api.closePeriod(periodForm.year, periodForm.month, periodForm.note || null); notify("ปิดงวดแล้ว"); setPeriods((await api.accountingPeriods()).data); } catch (e) { notify(e.message); } }}>ปิดงวด</button>
+          </div>
+          <div style={{ overflowX: "auto" }}>
+            <table className="data-table" style={{ width: "100%", minWidth: 560 }}>
+              <thead><tr><th>งวด</th><th>สถานะ</th><th>หมายเหตุ</th><th>ปิดเมื่อ</th><th></th></tr></thead>
+              <tbody>
+                {(periods || []).map((p) => (
+                  <tr key={p.id}>
+                    <td style={{ fontWeight: 600 }}>{p.year}-{String(p.month).padStart(2, "0")}</td>
+                    <td style={{ color: p.status === "closed" ? "#dc2626" : "#16a34a", fontWeight: 600 }}>{p.status === "closed" ? "ปิดแล้ว" : "เปิดอยู่"}</td>
+                    <td>{p.note || "-"}</td>
+                    <td>{p.status === "closed" ? thaiDate(p.closedAt) : "-"}</td>
+                    <td style={{ textAlign: "right" }}>{p.status === "closed" && <button className="icon-text" onClick={async () => { try { await api.reopenPeriod(p.year, p.month); notify("เปิดงวดแล้ว"); setPeriods((await api.accountingPeriods()).data); } catch (e) { notify(e.message); } }}>เปิดงวดใหม่</button>}</td>
+                  </tr>
+                ))}
+                {(!periods || !periods.length) && <tr><td colSpan={5} style={{ textAlign: "center", padding: 28, color: "#94a3b8" }}>ยังไม่มีการปิดงวด</td></tr>}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+
+      {tab === "audit" && auditIntegrity && (
+        <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+          <Card icon={auditIntegrity.ok ? Wallet : AlertTriangle} label="ความสมบูรณ์ของ Audit Log" value={auditIntegrity.ok ? "ไม่พบการแก้ไข ✓" : `พบความผิดปกติ ${auditIntegrity.breaks.length} จุด ✗`} tone={auditIntegrity.ok ? "#16a34a" : "#dc2626"} sub="ตรวจสอบด้วย hash chain (append-only)" />
+          <Card icon={FileText} label="จำนวนบันทึกทั้งหมด" value={`${auditIntegrity.totalEntries.toLocaleString()} รายการ`} tone="#2563eb" sub={auditIntegrity.lastEntryAt ? `ล่าสุด ${thaiDate(auditIntegrity.lastEntryAt)}` : ""} />
+          {!auditIntegrity.ok && (
+            <div style={{ flexBasis: "100%", background: "rgba(220,38,38,0.08)", borderRadius: 12, padding: 12 }}>
+              <strong style={{ color: "#dc2626" }}>จุดที่เชนขาด:</strong>
+              <ul>{auditIntegrity.breaks.map((b) => <li key={b.id}>#{b.id} — {b.reason}</li>)}</ul>
+            </div>
+          )}
         </div>
       )}
 

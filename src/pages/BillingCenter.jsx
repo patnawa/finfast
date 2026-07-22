@@ -464,6 +464,7 @@ function InvoiceForm({ seed, notify, onClose, onSaved }) {
   const [phone, setPhone] = useState(seed?.phone || "");
   const [contact, setContact] = useState(seed?.contact || "");
   const [invoiceDate, setInvoiceDate] = useState(todayIso());
+  const [taxDate, setTaxDate] = useState("");
   const [dueDays, setDueDays] = useState(30);
   const [vat, setVat] = useState(seed?.vat ?? 7);
   const [taxInclusive, setTaxInclusive] = useState(seed?.taxInclusive || false);
@@ -505,7 +506,7 @@ function InvoiceForm({ seed, notify, onClose, onSaved }) {
         issuerCompanyId: issuerId,
         sourceQuotationId: seed?.sourceQuotationId || undefined,
         customer: { id: customerId || undefined, name: name.trim(), taxId: taxId || null, address: address || null, phone: phone || null, contact: contact || null, paymentTermsDays: Number(dueDays) || 0 },
-        invoiceDate, dueDays: Number(dueDays) || 0, taxRate: String(vat), taxInclusive,
+        invoiceDate, taxDate: taxDate || null, dueDays: Number(dueDays) || 0, taxRate: String(vat), taxInclusive,
         creditTerms: creditTerms || null, deliveryTerms: deliveryTerms || null, notes: notes || null,
         lines: validLines.map((line) => ({ description: line.description.trim(), quantity: String(line.qty), unit: line.unit || "ชิ้น", unitPrice: String(line.price), discountSteps: lineDiscountSteps(line).map(String) })),
       });
@@ -529,6 +530,7 @@ function InvoiceForm({ seed, notify, onClose, onSaved }) {
           <label>ที่อยู่<input value={address} onChange={(e) => setAddress(e.target.value)} style={{ width: "100%" }} /></label>
           <label>ผู้ติดต่อ<input value={contact} onChange={(e) => setContact(e.target.value)} style={{ width: "100%" }} /></label>
           <label>วันที่ออก<input type="date" value={invoiceDate} onChange={(e) => setInvoiceDate(e.target.value)} style={{ width: "100%" }} /></label>
+          <label>จุดความรับผิด VAT (tax point)<input type="date" value={taxDate} onChange={(e) => setTaxDate(e.target.value)} placeholder="เท่ากับวันที่ออก" title="ปล่อยว่างหากตรงกับวันที่ออก; ใช้กับบริการที่จุดความรับผิดเกิดเมื่อรับชำระ" style={{ width: "100%" }} /></label>
           <label>ครบกำหนดชำระ (วัน)<input type="number" min={0} max={365} value={dueDays} onChange={(e) => setDueDays(e.target.value)} style={{ width: "100%" }} /></label>
           <label>VAT (%)<input type="number" min={0} max={100} step="0.01" value={vat} onChange={(e) => setVat(e.target.value)} style={{ width: "100%" }} /></label>
           <label style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 22 }}><input type="checkbox" checked={taxInclusive} onChange={(e) => setTaxInclusive(e.target.checked)} /> ราคารวม VAT แล้ว</label>

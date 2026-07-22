@@ -12,6 +12,7 @@ import { MENU_IDS, effectiveMenuPermissions, normalizeMenuPermissions } from './
 import { buildPromptPayPayload } from './promptpay.js'
 import { deliverMessage } from './notifier.js'
 import { buildEtaxInvoiceXml } from './etax.js'
+import { isValidThaiTaxId, buildGeneralJournal, journalToCsv } from './accounting.js'
 
 const uuid = z.string().uuid()
 const quotationStatuses = ['draft', 'pending_approval', 'approved', 'sent', 'rejected', 'expired', 'cancelled']
@@ -284,7 +285,7 @@ const nextSequence = async (client, companyId, type, period) => {
 
 const customerDto = row => ({
   id: row.id, code: row.customer_code, sapCardCode: row.sap_card_code, name: row.name,
-  taxId: row.tax_id, phone: row.phone, email: row.email, contact: row.contact_name,
+  taxId: row.tax_id, taxIdValid: isValidThaiTaxId(row.tax_id).valid, phone: row.phone, email: row.email, contact: row.contact_name,
   address: row.address, paymentTermsDays: row.payment_terms_days, active: row.active,
   creditLimit: row.credit_limit === null || row.credit_limit === undefined ? null : Number(row.credit_limit), creditHold: Boolean(row.credit_hold), lineUserId: row.line_user_id || null,
   archivedAt: row.archived_at, archiveReason: row.archive_reason,
@@ -474,6 +475,7 @@ const invoiceInput = z.object({
   overrideCredit: z.boolean().default(false),
   customer: customerInput,
   invoiceDate: z.iso.date().transform(value => new Date(`${value}T00:00:00.000Z`)),
+  taxDate: z.iso.date().optional().nullable(),
   dueDays: z.coerce.number().int().min(0).max(365).default(30),
   taxRate: decimalInput({ name: 'taxRate', scale: 4, min: 0, max: 100 }).default('7'),
   creditTerms: z.string().max(2000).optional().nullable(),
@@ -630,7 +632,7 @@ const whtCertInput = z.object({
   note: z.string().trim().max(2000).optional().nullable(),
 })
 const supplierDto = row => ({
-  id: row.id, code: row.supplier_code, name: row.name, taxId: row.tax_id, branchName: row.branch_name,
+  id: row.id, code: row.supplier_code, name: row.name, taxId: row.tax_id, taxIdValid: isValidThaiTaxId(row.tax_id).valid, branchName: row.branch_name,
   address: row.address, phone: row.phone, email: row.email, contact: row.contact_name, active: row.active,
   version: row.version, createdAt: row.created_at, updatedAt: row.updated_at,
 })
@@ -2028,7 +2030,7 @@ export function createApp({ db, config, sap }) {
         const date = input.invoiceDate
         const dueDate = new Date(date); dueDate.setUTCDate(dueDate.getUTCDate() + input.dueDays)
         const title = req.context.job_title || ROLE_TITLE_TH[req.context.user_role] || 'ผู้ออกเอกสาร'
-        const invoice = await client.query(`INSERT INTO invoices(company_id,issuer_company_id,issuer_snapshot,customer_id,customer_snapshot,source_quotation_id,invoice_date,due_date,subtotal,discount_total,shipping_rate_id,shipping_snapshot,shipping_amount,tax_rate,tax_total,grand_total,tax_inclusive,credit_terms,delivery_terms,notes,idempotency_key,idempotency_request_hash,sales_person_name,sales_person_title,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$25) RETURNING *`, [req.context.company_id, issuer.rows[0].id, issuerSnapshot(issuer.rows[0]), customer.id, quotationCustomerSnapshot(customer, input.customer, req.body.customer), sourceQuotationId, date.toISOString().slice(0, 10), dueDate.toISOString().slice(0, 10), totals.subtotal, totals.discountTotal, shipping.id, shipping.snapshot, totals.shippingAmount, input.taxRate, totals.taxTotal, totals.grandTotal, input.taxInclusive, input.creditTerms, input.deliveryTerms, input.notes, idempotencyKey, requestFingerprint, req.context.display_name, title, req.context.user_id])
+        const invoice = await client.query(`INSERT INTO invoices(company_id,issuer_company_id,issuer_snapshot,customer_id,customer_snapshot,source_quotation_id,invoice_date,due_date,subtotal,discount_total,shipping_rate_id,shipping_snapshot,shipping_amount,tax_rate,tax_total,grand_total,tax_inclusive,credit_terms,delivery_terms,notes,idempotency_key,idempotency_request_hash,sales_person_name,sales_person_title,tax_date,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$26,$25,$25) RETURNING *`, [req.context.company_id, issuer.rows[0].id, issuerSnapshot(issuer.rows[0]), customer.id, quotationCustomerSnapshot(customer, input.customer, req.body.customer), sourceQuotationId, date.toISOString().slice(0, 10), dueDate.toISOString().slice(0, 10), totals.subtotal, totals.discountTotal, shipping.id, shipping.snapshot, totals.shippingAmount, input.taxRate, totals.taxTotal, totals.grandTotal, input.taxInclusive, input.creditTerms, input.deliveryTerms, input.notes, idempotencyKey, requestFingerprint, req.context.display_name, title, req.context.user_id, input.taxDate || date.toISOString().slice(0, 10)])
         await persistInvoiceLines(client, invoice.rows[0].id, totals.lines)
         await client.query(`INSERT INTO invoice_status_history(invoice_id,to_status,note,changed_by) VALUES($1,'draft','สร้างใบแจ้งหนี้ฉบับร่าง',$2)`, [invoice.rows[0].id, req.context.user_id])
         await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'create','invoice',$3,$4)`, [req.context.company_id, req.context.user_id, invoice.rows[0].id, { ...invoice.rows[0], lines: totals.lines }])
@@ -2381,26 +2383,31 @@ export function createApp({ db, config, sap }) {
       const { dateFrom, dateTo } = reportRange(req.query)
       const rows = await db.query(`
         SELECT * FROM (
-          SELECT i.invoice_date doc_date, i.invoice_number doc_number, 'invoice' doc_type,
+          SELECT i.tax_date doc_date, i.invoice_number doc_number, 'invoice' doc_type,
                  i.customer_snapshot->>'name' customer_name, i.customer_snapshot->>'taxId' customer_tax_id,
                  round(i.subtotal - i.discount_total + i.shipping_amount - CASE WHEN i.tax_inclusive THEN i.tax_total ELSE 0 END, 2) tax_base,
                  i.tax_total, i.grand_total
           FROM invoices i
           WHERE i.company_id=$1 AND i.invoice_number IS NOT NULL AND i.status <> 'void'
-            AND ($2::date IS NULL OR i.invoice_date >= $2::date) AND ($3::date IS NULL OR i.invoice_date <= $3::date)
+            AND ($2::date IS NULL OR i.tax_date >= $2::date) AND ($3::date IS NULL OR i.tax_date <= $3::date)
           UNION ALL
-          SELECT n.note_date, n.note_number, n.note_type,
+          SELECT n.tax_date, n.note_number, n.note_type,
                  n.customer_snapshot->>'name', n.customer_snapshot->>'taxId',
                  (CASE WHEN n.note_type='credit' THEN -1 ELSE 1 END) * round(n.subtotal - n.discount_total + n.shipping_amount - CASE WHEN n.tax_inclusive THEN n.tax_total ELSE 0 END, 2),
                  (CASE WHEN n.note_type='credit' THEN -1 ELSE 1 END) * n.tax_total,
                  (CASE WHEN n.note_type='credit' THEN -1 ELSE 1 END) * n.grand_total
           FROM credit_debit_notes n
           WHERE n.company_id=$1 AND n.status <> 'void'
-            AND ($2::date IS NULL OR n.note_date >= $2::date) AND ($3::date IS NULL OR n.note_date <= $3::date)
+            AND ($2::date IS NULL OR n.tax_date >= $2::date) AND ($3::date IS NULL OR n.tax_date <= $3::date)
         ) docs ORDER BY doc_date, doc_number`, [req.context.company_id, dateFrom, dateTo])
-      const data = rows.rows.map(row => ({ date: row.doc_date, number: row.doc_number, type: row.doc_type, customerName: row.customer_name, customerTaxId: row.customer_tax_id, taxBase: Number(row.tax_base), taxAmount: Number(row.tax_total), total: Number(row.grand_total) }))
-      const summary = data.reduce((acc, row) => ({ taxBase: acc.taxBase + row.taxBase, taxAmount: acc.taxAmount + row.taxAmount, total: acc.total + row.total, count: acc.count + 1 }), { taxBase: 0, taxAmount: 0, total: 0, count: 0 })
-      res.json({ data, summary: { taxBase: Number(summary.taxBase.toFixed(2)), taxAmount: Number(summary.taxAmount.toFixed(2)), total: Number(summary.total.toFixed(2)), count: summary.count }, range: { dateFrom, dateTo } })
+      // A full tax invoice (ใบกำกับภาษีเต็มรูป) is invalid without the buyer's tax
+      // ID; flag those rows so they can be fixed before ภ.พ.30 is filed.
+      const data = rows.rows.map(row => {
+        const taxId = String(row.customer_tax_id || '').trim()
+        return { date: row.doc_date, number: row.doc_number, type: row.doc_type, customerName: row.customer_name, customerTaxId: row.customer_tax_id, taxIdMissing: !taxId, taxIdInvalid: Boolean(taxId) && !isValidThaiTaxId(taxId).valid, taxBase: Number(row.tax_base), taxAmount: Number(row.tax_total), total: Number(row.grand_total) }
+      })
+      const summary = data.reduce((acc, row) => ({ taxBase: acc.taxBase + row.taxBase, taxAmount: acc.taxAmount + row.taxAmount, total: acc.total + row.total, count: acc.count + 1, missingTaxIdCount: acc.missingTaxIdCount + (row.taxIdMissing ? 1 : 0), invalidTaxIdCount: acc.invalidTaxIdCount + (row.taxIdInvalid ? 1 : 0) }), { taxBase: 0, taxAmount: 0, total: 0, count: 0, missingTaxIdCount: 0, invalidTaxIdCount: 0 })
+      res.json({ data, summary: { taxBase: Number(summary.taxBase.toFixed(2)), taxAmount: Number(summary.taxAmount.toFixed(2)), total: Number(summary.total.toFixed(2)), count: summary.count, missingTaxIdCount: summary.missingTaxIdCount, invalidTaxIdCount: summary.invalidTaxIdCount }, range: { dateFrom, dateTo } })
     } catch (error) { next(error) }
   })
 
@@ -2504,8 +2511,8 @@ export function createApp({ db, config, sap }) {
       const params = [req.context.company_id, dateFrom, dateTo]
       const baseExpr = `round(subtotal-discount_total+shipping_amount-CASE WHEN tax_inclusive THEN tax_total ELSE 0 END,2)`
       const [inv, notes, bills] = await Promise.all([
-        db.query(`SELECT coalesce(sum(${baseExpr}),0) base, coalesce(sum(tax_total),0) tax FROM invoices WHERE company_id=$1 AND invoice_number IS NOT NULL AND status<>'void' AND ($2::date IS NULL OR invoice_date>=$2::date) AND ($3::date IS NULL OR invoice_date<=$3::date)`, params),
-        db.query(`SELECT coalesce(sum((CASE WHEN note_type='credit' THEN -1 ELSE 1 END)*${baseExpr}),0) base, coalesce(sum((CASE WHEN note_type='credit' THEN -1 ELSE 1 END)*tax_total),0) tax FROM credit_debit_notes WHERE company_id=$1 AND status<>'void' AND ($2::date IS NULL OR note_date>=$2::date) AND ($3::date IS NULL OR note_date<=$3::date)`, params),
+        db.query(`SELECT coalesce(sum(${baseExpr}),0) base, coalesce(sum(tax_total),0) tax FROM invoices WHERE company_id=$1 AND invoice_number IS NOT NULL AND status<>'void' AND ($2::date IS NULL OR tax_date>=$2::date) AND ($3::date IS NULL OR tax_date<=$3::date)`, params),
+        db.query(`SELECT coalesce(sum((CASE WHEN note_type='credit' THEN -1 ELSE 1 END)*${baseExpr}),0) base, coalesce(sum((CASE WHEN note_type='credit' THEN -1 ELSE 1 END)*tax_total),0) tax FROM credit_debit_notes WHERE company_id=$1 AND status<>'void' AND ($2::date IS NULL OR tax_date>=$2::date) AND ($3::date IS NULL OR tax_date<=$3::date)`, params),
         db.query(`SELECT coalesce(sum(subtotal),0) base, coalesce(sum(tax_total),0) tax FROM supplier_bills WHERE company_id=$1 AND status<>'void' AND ($2::date IS NULL OR bill_date>=$2::date) AND ($3::date IS NULL OR bill_date<=$3::date)`, params),
       ])
       const salesBase = Number((Number(inv.rows[0].base) + Number(notes.rows[0].base)).toFixed(2))
@@ -2859,6 +2866,12 @@ export function createApp({ db, config, sap }) {
   app.post('/api/wht-certificates', requireRoles('admin', 'manager'), requireMenuAccess('purchases'), async (req, res, next) => {
     try {
       const input = whtCertInput.parse(req.body)
+      // Guard the rate against the statutory preset for this income type. Custom
+      // income types (not in the preset table) remain free-rate.
+      const preset = await db.query('SELECT rate FROM wht_income_type_presets WHERE label_th=$1', [input.incomeType])
+      if (preset.rowCount && Number(preset.rows[0].rate) !== Number(input.whtRate)) {
+        throw Object.assign(new Error(`อัตราภาษีหัก ณ ที่จ่ายสำหรับ "${input.incomeType}" ตามกฎหมายคือ ${Number(preset.rows[0].rate)}% (ระบุ ${Number(input.whtRate)}%)`), { status: 400, code: 'invalid_wht_rate' })
+      }
       const created = await db.transaction(async client => {
         const supplier = await client.query('SELECT * FROM suppliers WHERE id=$1 AND company_id=$2', [input.supplierId, req.context.company_id])
         if (!supplier.rowCount) throw Object.assign(new Error('ไม่พบผู้ขาย'), { status: 400, code: 'invalid_reference' })
@@ -2910,13 +2923,122 @@ export function createApp({ db, config, sap }) {
       const { dateFrom, dateTo } = reportRange(req.query)
       const params = [req.context.company_id, dateFrom, dateTo]
       const [invoiceVat, noteVat, inputVat] = await Promise.all([
-        db.query(`SELECT coalesce(sum(tax_total),0) v FROM invoices WHERE company_id=$1 AND invoice_number IS NOT NULL AND status<>'void' AND ($2::date IS NULL OR invoice_date>=$2::date) AND ($3::date IS NULL OR invoice_date<=$3::date)`, params),
-        db.query(`SELECT coalesce(sum(CASE WHEN note_type='credit' THEN -tax_total ELSE tax_total END),0) v FROM credit_debit_notes WHERE company_id=$1 AND status<>'void' AND ($2::date IS NULL OR note_date>=$2::date) AND ($3::date IS NULL OR note_date<=$3::date)`, params),
+        db.query(`SELECT coalesce(sum(tax_total),0) v FROM invoices WHERE company_id=$1 AND invoice_number IS NOT NULL AND status<>'void' AND ($2::date IS NULL OR tax_date>=$2::date) AND ($3::date IS NULL OR tax_date<=$3::date)`, params),
+        db.query(`SELECT coalesce(sum(CASE WHEN note_type='credit' THEN -tax_total ELSE tax_total END),0) v FROM credit_debit_notes WHERE company_id=$1 AND status<>'void' AND ($2::date IS NULL OR tax_date>=$2::date) AND ($3::date IS NULL OR tax_date<=$3::date)`, params),
         db.query(`SELECT coalesce(sum(tax_total),0) v FROM supplier_bills WHERE company_id=$1 AND status<>'void' AND ($2::date IS NULL OR bill_date>=$2::date) AND ($3::date IS NULL OR bill_date<=$3::date)`, params),
       ])
       const outputVat = Number((Number(invoiceVat.rows[0].v) + Number(noteVat.rows[0].v)).toFixed(2))
       const input = Number(Number(inputVat.rows[0].v).toFixed(2))
       res.json({ data: { outputVat, inputVat: input, netVatPayable: Number((outputVat - input).toFixed(2)) }, range: { dateFrom, dateTo } })
+    } catch (error) { next(error) }
+  })
+
+  // ── Accounting period close (ปิดงวดบัญชี) ──────────────────────────────────
+  const periodInput = z.object({
+    year: z.coerce.number().int().min(2000).max(3000),
+    month: z.coerce.number().int().min(1).max(12),
+    note: z.string().trim().max(500).optional().nullable(),
+  })
+  const periodDto = row => ({
+    id: row.id, year: row.period_year, month: row.period_month, status: row.status,
+    note: row.note, closedAt: row.closed_at, closedBy: row.closed_by,
+    reopenedAt: row.reopened_at, reopenedBy: row.reopened_by,
+  })
+
+  app.get('/api/accounting-periods', requireMenuAccess('reports'), async (req, res, next) => {
+    try {
+      const rows = await db.query('SELECT * FROM accounting_periods WHERE company_id=$1 ORDER BY period_year DESC, period_month DESC', [req.context.company_id])
+      res.json({ data: rows.rows.map(periodDto) })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/accounting-periods/close', requireRoles('admin'), requireMenuAccess('reports'), async (req, res, next) => {
+    try {
+      const input = periodInput.parse(req.body)
+      const period = await db.transaction(async client => {
+        const result = await client.query(
+          `INSERT INTO accounting_periods(company_id,period_year,period_month,status,note,closed_by,closed_at)
+           VALUES($1,$2,$3,'closed',$4,$5,now())
+           ON CONFLICT(company_id,period_year,period_month)
+           DO UPDATE SET status='closed',note=EXCLUDED.note,closed_by=$5,closed_at=now(),reopened_at=NULL,reopened_by=NULL
+           RETURNING *`,
+          [req.context.company_id, input.year, input.month, input.note || null, req.context.user_id])
+        await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'close_period','accounting_period',$3,$4)`, [req.context.company_id, req.context.user_id, result.rows[0].id, periodDto(result.rows[0])])
+        return result.rows[0]
+      })
+      res.status(201).json({ data: periodDto(period) })
+    } catch (error) { next(error) }
+  })
+
+  app.post('/api/accounting-periods/reopen', requireRoles('admin'), requireMenuAccess('reports'), async (req, res, next) => {
+    try {
+      const input = periodInput.parse(req.body)
+      const period = await db.transaction(async client => {
+        const result = await client.query(
+          `UPDATE accounting_periods SET status='open',reopened_at=now(),reopened_by=$4,note=COALESCE($5,note)
+           WHERE company_id=$1 AND period_year=$2 AND period_month=$3 RETURNING *`,
+          [req.context.company_id, input.year, input.month, req.context.user_id, input.note || null])
+        if (!result.rowCount) throw Object.assign(new Error('ไม่พบงวดบัญชีที่ปิดไว้'), { status: 404 })
+        await client.query(`INSERT INTO audit_logs(company_id,user_id,action,entity_type,entity_id,after_data) VALUES($1,$2,'reopen_period','accounting_period',$3,$4)`, [req.context.company_id, req.context.user_id, result.rows[0].id, periodDto(result.rows[0])])
+        return result.rows[0]
+      })
+      res.json({ data: periodDto(period) })
+    } catch (error) { next(error) }
+  })
+
+  // ── Audit-trail integrity (hash chain verification) ────────────────────────
+  app.get('/api/reports/audit-integrity', requireRoles('admin'), requireMenuAccess('reports'), async (req, res, next) => {
+    try {
+      const [broken, totals] = await Promise.all([
+        db.query('SELECT broken_id, reason FROM verify_audit_chain($1)', [req.context.company_id]),
+        db.query('SELECT count(*)::int n, max(created_at) last FROM audit_logs WHERE company_id=$1', [req.context.company_id]),
+      ])
+      res.json({ data: {
+        ok: broken.rowCount === 0,
+        breaks: broken.rows.map(row => ({ id: Number(row.broken_id), reason: row.reason })),
+        totalEntries: totals.rows[0].n,
+        lastEntryAt: totals.rows[0].last,
+      } })
+    } catch (error) { next(error) }
+  })
+
+  // ── Withholding-tax rate presets (statutory rates by income type) ──────────
+  app.get('/api/wht-rate-presets', requireMenuAccess('purchases'), async (req, res, next) => {
+    try {
+      const rows = await db.query('SELECT code,label_th,rate,default_form FROM wht_income_type_presets ORDER BY sort_order, label_th')
+      res.json({ data: rows.rows.map(row => ({ code: row.code, label: row.label_th, rate: Number(row.rate), defaultForm: row.default_form })) })
+    } catch (error) { next(error) }
+  })
+
+  // ── General journal export (สมุดรายวันทั่วไป) for FlowAccount/PEAK/Express ──
+  const loadJournalData = async (companyId, dateFrom, dateTo) => {
+    const params = [companyId, dateFrom, dateTo]
+    const [invoices, notes, receipts, bills, whts] = await Promise.all([
+      db.query(`SELECT to_char(tax_date,'YYYY-MM-DD') tax_date, invoice_number, tax_total, grand_total, customer_snapshot->>'name' party_name, customer_snapshot->>'taxId' party_tax_id FROM invoices WHERE company_id=$1 AND invoice_number IS NOT NULL AND status<>'void' AND ($2::date IS NULL OR tax_date>=$2::date) AND ($3::date IS NULL OR tax_date<=$3::date)`, params),
+      db.query(`SELECT to_char(tax_date,'YYYY-MM-DD') tax_date, note_number, note_type, tax_total, grand_total, customer_snapshot->>'name' party_name, customer_snapshot->>'taxId' party_tax_id FROM credit_debit_notes WHERE company_id=$1 AND status<>'void' AND ($2::date IS NULL OR tax_date>=$2::date) AND ($3::date IS NULL OR tax_date<=$3::date)`, params),
+      db.query(`SELECT to_char(receipt_date,'YYYY-MM-DD') receipt_date, receipt_number, applied_amount, withholding_tax_amount, customer_snapshot->>'name' party_name, customer_snapshot->>'taxId' party_tax_id FROM receipts WHERE company_id=$1 AND status='issued' AND ($2::date IS NULL OR receipt_date>=$2::date) AND ($3::date IS NULL OR receipt_date<=$3::date)`, params),
+      db.query(`SELECT to_char(bill_date,'YYYY-MM-DD') bill_date, bill_number, tax_total, grand_total, supplier_snapshot->>'name' party_name, supplier_snapshot->>'taxId' party_tax_id FROM supplier_bills WHERE company_id=$1 AND status<>'void' AND ($2::date IS NULL OR bill_date>=$2::date) AND ($3::date IS NULL OR bill_date<=$3::date)`, params),
+      db.query(`SELECT to_char(cert_date,'YYYY-MM-DD') cert_date, cert_number, income_type, wht_amount, supplier_snapshot->>'name' party_name, supplier_snapshot->>'taxId' party_tax_id FROM wht_certificates WHERE company_id=$1 AND status<>'void' AND ($2::date IS NULL OR cert_date>=$2::date) AND ($3::date IS NULL OR cert_date<=$3::date)`, params),
+    ])
+    return buildGeneralJournal({ invoices: invoices.rows, notes: notes.rows, receipts: receipts.rows, bills: bills.rows, whts: whts.rows })
+  }
+
+  app.get('/api/reports/gl-journal', requireMenuAccess('reports'), async (req, res, next) => {
+    try {
+      const { dateFrom, dateTo } = reportRange(req.query)
+      const lines = await loadJournalData(req.context.company_id, dateFrom, dateTo)
+      const totals = lines.reduce((acc, line) => ({ debit: acc.debit + Number(line.debit), credit: acc.credit + Number(line.credit) }), { debit: 0, credit: 0 })
+      res.json({ data: lines, totals: { debit: Number(totals.debit.toFixed(2)), credit: Number(totals.credit.toFixed(2)) }, balanced: Math.abs(totals.debit - totals.credit) < 0.005, range: { dateFrom, dateTo } })
+    } catch (error) { next(error) }
+  })
+
+  app.get('/api/reports/gl-journal.csv', requireMenuAccess('reports'), async (req, res, next) => {
+    try {
+      const { dateFrom, dateTo } = reportRange(req.query)
+      const lines = await loadJournalData(req.context.company_id, dateFrom, dateTo)
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8')
+      res.setHeader('Content-Disposition', `attachment; filename="gl-journal-${dateFrom || 'all'}_${dateTo || 'all'}.csv"`)
+      res.send(journalToCsv(lines))
     } catch (error) { next(error) }
   })
 
@@ -3451,6 +3573,7 @@ export function createApp({ db, config, sap }) {
     if (error.code === '23503') return res.status(400).json({ error: 'invalid_reference', message: 'ข้อมูลที่อ้างอิงไม่มีอยู่ในระบบหรือไม่พร้อมใช้งาน' })
     if (error.code === '23505') return res.status(409).json({ error: 'duplicate_record', message: 'ข้อมูลนี้มีอยู่แล้วในระบบ' })
     if (error.code === '23514') return res.status(400).json({ error: 'financial_integrity_error', message: 'ยอดเอกสารไม่ตรงกับรายการสินค้า' })
+    if (error.code === 'P0010') return res.status(409).json({ error: 'accounting_period_closed', message: error.message })
     if (error.code === '22003') return res.status(400).json({ error: 'value_out_of_range', message: 'ตัวเลขที่กรอกเกินขอบเขตที่ระบบรองรับ' })
     // Only errors this code raised deliberately carry a status; anything else is
     // a bug, and its `code`/`name` would hand out PostgreSQL SQLSTATEs or

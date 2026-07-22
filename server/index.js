@@ -18,8 +18,14 @@ if (sap.enabled) worker.start()
 
 const pruneAuditLogs = async () => {
   try {
-    const result = await database.query(`DELETE FROM audit_logs
-      WHERE created_at < now()-($1::text||' days')::interval`, [config.AUDIT_RETENTION_DAYS])
+    // audit_logs is append-only; the immutability trigger only permits deletes in
+    // a transaction that opts in via this session flag. Retention prunes the
+    // oldest rows, which leaves the surviving hash chain internally consistent.
+    const result = await database.transaction(async client => {
+      await client.query("SET LOCAL finfast.allow_audit_purge='on'")
+      return client.query(`DELETE FROM audit_logs
+        WHERE created_at < now()-($1::text||' days')::interval`, [config.AUDIT_RETENTION_DAYS])
+    })
     if (result.rowCount) console.log(`Pruned ${result.rowCount} audit logs older than ${config.AUDIT_RETENTION_DAYS} days`)
   } catch (error) {
     console.error('Audit log retention cleanup failed', error)

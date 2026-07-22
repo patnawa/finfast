@@ -207,10 +207,19 @@ function BillModal({ notify, onClose, onSaved }) {
 
 function CertModal({ notify, onClose, onSaved }) {
   const [suppliers, setSuppliers] = useState([]);
+  const [presets, setPresets] = useState([]);
   const [form, setForm] = useState({ supplierId: "", certDate: todayIso(), taxForm: "pnd53", incomeType: "ค่าบริการ", baseAmount: 0, whtRate: 3, note: "" });
   const [saving, setSaving] = useState(false);
-  useEffect(() => { api.suppliers().then(r => setSuppliers(r.data)).catch(() => {}); }, []);
+  useEffect(() => { api.suppliers().then(r => setSuppliers(r.data)).catch(() => {}); api.whtRatePresets().then(r => setPresets(r.data)).catch(() => {}); }, []);
   const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
+  // Selecting a statutory income type snaps the rate to the legal percentage; the
+  // server enforces the same rule so a wrong rate cannot be issued.
+  const pickIncomeType = (e) => {
+    const label = e.target.value;
+    const preset = presets.find(p => p.label === label);
+    setForm(f => ({ ...f, incomeType: label, whtRate: preset ? preset.rate : f.whtRate }));
+  };
+  const matchedPreset = presets.find(p => p.label === form.incomeType);
   const wht = satang(num(form.baseAmount) * (num(form.whtRate) / 100));
   const save = async () => {
     if (!form.supplierId) return notify("เลือกผู้ขาย");
@@ -225,8 +234,8 @@ function CertModal({ notify, onClose, onSaved }) {
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
         <Field label="วันที่"><input type="date" value={form.certDate} onChange={set("certDate")} style={{ width: "100%" }} /></Field>
         <Field label="แบบยื่น"><select value={form.taxForm} onChange={set("taxForm")} style={{ width: "100%" }}><option value="pnd53">ภ.ง.ด.53 (นิติบุคคล)</option><option value="pnd3">ภ.ง.ด.3 (บุคคลธรรมดา)</option></select></Field>
-        <Field label="ประเภทเงินได้"><input value={form.incomeType} onChange={set("incomeType")} style={{ width: "100%" }} /></Field>
-        <Field label="อัตราหัก %"><input type="number" value={form.whtRate} onChange={set("whtRate")} style={{ width: "100%" }} /></Field>
+        <Field label="ประเภทเงินได้"><input list="wht-income-types" value={form.incomeType} onChange={pickIncomeType} style={{ width: "100%" }} /><datalist id="wht-income-types">{presets.map(p => <option key={p.code} value={p.label} />)}</datalist></Field>
+        <Field label="อัตราหัก %"><input type="number" value={form.whtRate} onChange={set("whtRate")} disabled={Boolean(matchedPreset)} title={matchedPreset ? `อัตราตามกฎหมายสำหรับ ${form.incomeType} = ${matchedPreset.rate}%` : ""} style={{ width: "100%" }} /></Field>
         <Field label="ฐานเงินได้"><input type="number" value={form.baseAmount} onChange={set("baseAmount")} style={{ width: "100%" }} /></Field>
       </div>
       <div style={{ background: "rgba(22,163,74,0.1)", borderRadius: 10, padding: 10, display: "flex", justifyContent: "space-between", fontWeight: 700 }}><span>ภาษีที่หัก</span><span>{money(wht)}</span></div>
