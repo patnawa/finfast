@@ -30,7 +30,7 @@ export const systemNavItems = [
 
 export const allNavItems = [...navItems, ...systemNavItems]
 
-export function Sidebar({ page, onNavigate, open, onClose, user, allowedPages = [], onLogout, onProfile }) {
+export function Sidebar({ page, onNavigate, open, onClose, user, allowedPages = [], simpleMode = false, onToggleSimple, onLogout, onProfile }) {
   return <>
     <aside className={`sidebar ${open ? 'sidebar-open' : ''}`}>
       <div className="brand">
@@ -48,6 +48,16 @@ export function Sidebar({ page, onNavigate, open, onClose, user, allowedPages = 
         <p className="nav-label secondary">จัดการระบบ</p>
         {systemNavItems.filter(item => allowedPages.includes(item.id)).map(({ id, label, icon: Icon }) => <button key={id} className={page === id ? 'active' : ''} onClick={() => { onNavigate(id); onClose() }}><Icon size={19} /><span>{label}</span></button>)}
       </nav>
+      {onToggleSimple && (
+        <button
+          onClick={onToggleSimple}
+          title={simpleMode ? 'แสดงเมนูขั้นสูงทั้งหมด' : 'ซ่อนเมนูขั้นสูง (โหมดง่าย)'}
+          style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '4px 12px 8px', padding: '8px 12px', borderRadius: 10, border: '1px solid rgba(148,163,184,0.3)', background: simpleMode ? 'rgba(37,99,235,0.12)' : 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 13 }}
+        >
+          <Sparkles size={16} />
+          <span>{simpleMode ? 'โหมดง่าย · เปิดอยู่' : 'แสดงเมนูทั้งหมด'}</span>
+        </button>
+      )}
       <div className="sidebar-card">
         <div className="sidebar-card-icon"><Sparkles size={18} /></div>
         <div><strong>Smart Import</strong><p>นำเข้า Excel, CSV, Word · พรีวิว PDF</p></div>
