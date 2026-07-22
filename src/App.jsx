@@ -199,6 +199,11 @@ const pagesForUser = (user) =>
   Array.isArray(user?.allowedPages)
     ? user.allowedPages
     : rolePages[user?.role] || ["dashboard"];
+// "โหมดง่าย": show only the menus a shop needs day-to-day and hide the advanced
+// ones (purchasing, approvals, users, audit…) so a new owner isn't overwhelmed.
+const ESSENTIAL_PAGES = [
+  "dashboard", "quotes", "history", "invoices", "receipts", "customers", "catalog", "reports", "company",
+];
 const initialCustomer = {
   id: null,
   code: "",
@@ -484,6 +489,16 @@ function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const [passwordOpen, setPasswordOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [simpleMode, setSimpleMode] = useState(
+    () => localStorage.getItem("finfast-simple-mode") !== "off",
+  );
+  const toggleSimpleMode = () => {
+    setSimpleMode((current) => {
+      const next = !current;
+      localStorage.setItem("finfast-simple-mode", next ? "on" : "off");
+      return next;
+    });
+  };
   const [catalog, setCatalog] = useState([]);
   const [shippingRates, setShippingRates] = useState([]);
   const [customers, setCustomers] = useState([]);
@@ -862,6 +877,9 @@ function App() {
   if (!currentUser) return <LoginPage onLogin={login} />;
 
   const allowedPages = pagesForUser(currentUser);
+  const visiblePages = simpleMode
+    ? allowedPages.filter((page) => ESSENTIAL_PAGES.includes(page))
+    : allowedPages;
   const canCreateQuote =
     ["admin", "manager", "sales"].includes(currentUser.role) &&
     allowedPages.includes("quotes");
@@ -874,7 +892,9 @@ function App() {
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
         user={currentUser}
-        allowedPages={allowedPages}
+        allowedPages={visiblePages}
+        simpleMode={simpleMode}
+        onToggleSimple={toggleSimpleMode}
         onLogout={logout}
         onProfile={() => setPasswordOpen(true)}
       />
@@ -1112,7 +1132,7 @@ function App() {
           )}
         </main>
       </div>
-      <MobileNav page={page} onNavigate={setPage} allowedPages={allowedPages} />
+      <MobileNav page={page} onNavigate={setPage} allowedPages={visiblePages} />
       {passwordOpen && (
         <PasswordModal
           user={currentUser}
